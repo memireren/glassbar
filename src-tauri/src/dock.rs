@@ -49,12 +49,18 @@ use crate::sysinfo::Sampler;
 use crate::winlist::{AppEntry, Tracker};
 use crate::{icons, shell, taskbar, tray, util, wallpaper, winlist};
 
-/// Height of the screen strip reserved for the dock, in logical pixels:
-/// 4 gap below + 44 dock, nothing above, so a maximised window ends exactly
-/// at the dock's top edge. 48 is also the height of the Windows 11 taskbar,
-/// which keeps desktop icons where they were. Must match --strip in
-/// ui/style.css.
-pub const STRIP_H: f64 = 48.0;
+/// The dock is 44 logical pixels tall at normal size, on a 4 px gap. The
+/// screen strip reserved for it is exactly gap + dock, nothing above, so a
+/// maximised window ends at the dock's top edge. At normal size that is
+/// 48 px, the height of the Windows 11 taskbar, which keeps desktop icons
+/// where they were. Must match DOCK_H and DOCK_GAP in ui/app.js.
+const DOCK_H: f64 = 44.0;
+const DOCK_GAP: f64 = 4.0;
+
+/// Height of the reserved strip in logical pixels for a dock size setting.
+fn strip_logical(dock_scale: f64) -> f64 {
+    DOCK_GAP + DOCK_H * dock_scale
+}
 /// Height of the whole (mostly invisible) window, in logical pixels.
 pub const WIN_H: f64 = 560.0;
 const APPBAR_MSG: u32 = WM_APP + 77;
@@ -84,8 +90,8 @@ impl Geometry {
     fn win_h(&self) -> i32 {
         (WIN_H * self.scale()).round() as i32
     }
-    fn strip_h(&self) -> i32 {
-        (STRIP_H * self.scale()).round() as i32
+    fn strip_h(&self, dock_scale: f64) -> i32 {
+        (strip_logical(dock_scale) * self.scale()).round() as i32
     }
 }
 
@@ -200,7 +206,10 @@ fn layout(s: &Shared) {
             SWP_NOACTIVATE,
         );
         if s.ready.load(Ordering::SeqCst) && !s.cleaned.load(Ordering::SeqCst) {
-            let reserve = s.settings.lock().unwrap().reserve_space;
+            let (reserve, dock_scale) = {
+                let st = s.settings.lock().unwrap();
+                (st.reserve_space, st.dock_scale())
+            };
             let mut abd = appbar_data(hwnd);
             if reserve {
                 if !s.appbar_registered.swap(true, Ordering::SeqCst) {
@@ -209,7 +218,7 @@ fn layout(s: &Shared) {
                 abd.uEdge = ABE_BOTTOM;
                 abd.rc = RECT {
                     left: g.left,
-                    top: g.bottom - g.strip_h(),
+                    top: g.bottom - g.strip_h(dock_scale),
                     right: g.right,
                     bottom: g.bottom,
                 };
@@ -224,8 +233,6 @@ fn layout(s: &Shared) {
     backdrop::set_band(backdrop::Band {
         px: [0, mon_h.saturating_sub(g.win_h().max(0) as u32), mon_w, mon_h],
         scale: g.scale() as f32,
-        // About half a CSS pixel per kept pixel at any display scaling.
-        factor: (2.0 * g.scale()).round().max(1.0) as u32,
     });
 
     let changed = {
@@ -266,7 +273,8 @@ fn apply_regions(s: &Shared, rects: &[RectIn]) {
             // Never leave the tall invisible window fully clickable: fall
             // back to just the reserved strip.
             let g = *s.geometry.lock().unwrap();
-            let strip = CreateRectRgn(0, g.win_h() - g.strip_h(), g.right - g.left, g.win_h());
+            let dock_scale = s.settings.lock().unwrap().dock_scale();
+            let strip = CreateRectRgn(0, g.win_h() - g.strip_h(dock_scale), g.right - g.left, g.win_h());
             CombineRgn(Some(total), Some(total), Some(strip), RGN_OR);
             let _ = DeleteObject(strip.into());
         }
@@ -680,6 +688,7 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     backdrop::init(move |seq| {
         let _ = events.emit("backdrop", seq);
     });
+    backdrop::set_quality(&s.settings.lock().unwrap().glass_quality());
     set_capture_exclusion(&s);
 
     layout(&s);
@@ -736,11 +745,13 @@ pub fn cleanup() {
 // -------------------------------------------------------------- commands
 
 fn settings_json(s: &Shared) -> serde_json::Value {
+    // Copy first: the settings lock must not be held twice in one expression.
+    let current = s.settings.lock().unwrap().clone();
     serde_json::json!({
-        "settings": *s.settings.lock().unwrap(),
+        "settings": current,
         "autostart": settings::autostart_enabled(),
         "live": backdrop::is_running(),
-        "strip_h": STRIP_H,
+        "strip_h": strip_logical(current.dock_scale()),
         "win_h": WIN_H,
         "version": env!("CARGO_PKG_VERSION"),
     })
@@ -938,6 +949,19 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
             ("reserve_space", serde_json::Value::Bool(v)) => st.reserve_space = *v,
             ("live_glass", serde_json::Value::Bool(v)) => st.live_glass = *v,
             ("tray_style", serde_json::Value::String(v)) => st.tray_style = v.clone(),
+            // Forget every look-and-feel option: back to the defaults.
+            ("ui_reset", _) => st.ui.clear(),
+            // Look-and-feel options are stored as given; only simple, small
+            // values are accepted.
+            (k, v)
+                if k.starts_with("ui_")
+                    && k.len() <= 40
+                    && (v.is_boolean()
+                        || v.is_number()
+                        || v.as_str().map(|t| t.len() <= 40).unwrap_or(false)) =>
+            {
+                st.ui.insert(k.to_string(), v.clone());
+            }
             ("autostart", serde_json::Value::Bool(v)) => settings::set_autostart(*v),
             _ => util::log(format!("set_setting: ignored {}={}", key, value)),
         }
@@ -945,7 +969,12 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
     }
     // These two change how the window itself behaves; apply them on its
     // own thread, after the settings lock is released.
-    if key == "reserve_space" || key == "live_glass" {
+    if key == "ui_glass_quality" || key == "ui_reset" {
+        // Capture restarts by itself (see sync_backdrop) at the new pace.
+        backdrop::set_quality(&s.settings.lock().unwrap().glass_quality());
+        backdrop::stop();
+    }
+    if matches!(key.as_str(), "reserve_space" | "live_glass" | "ui_dock_scale" | "ui_reset") {
         let s2 = s.clone();
         let _ = s.app.run_on_main_thread(move || {
             layout(&s2);
@@ -1011,7 +1040,7 @@ pub async fn open_settings(app: AppHandle) {
             .build(),
     )
     .theme(Some(window_theme(&theme)))
-    .inner_size(480.0, 780.0)
+    .inner_size(520.0, 620.0)
     .min_inner_size(420.0, 420.0)
     .maximizable(false)
     .center()

@@ -80,69 +80,164 @@
     .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
     .btn.danger { color: #ff8f84; }
     body[data-theme="frost"] .btn.danger { color: #c4291c; }
+
+    /* Tabs across the top: one page of options at a time */
+    .tabs { display: flex; gap: 2px; padding: 3px; margin-bottom: 14px; border-radius: 10px; background: var(--seg); border: 1px solid var(--line); }
+    .tabs button { flex: 1; padding: 7px 4px; border-radius: 7px; font-size: 12.5px; white-space: nowrap; color: var(--dim); }
+    .tabs button:hover { color: var(--fg); }
+    .tabs button.sel { background: var(--card); color: var(--fg); font-weight: 600; box-shadow: 0 0 0 1px var(--line); }
+    [hidden] { display: none !important; }
+
+    input[type="range"] { width: 170px; flex: none; accent-color: var(--accent); }
+
+    .swatches { display: flex; gap: 6px; flex: none; }
+    .swatches button { width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent; background-clip: padding-box; }
+    .swatches button.sel { border-color: var(--fg); }
+    .swatches button.theme { background: conic-gradient(#4cc2ff, #8b7bff, #ff7ab8, #ff8a4c, #f2c94c, #5ddc86, #4cc2ff); }
   </style>
 </head>
 <body data-theme="glass">
   <h1>GlassBar Ayarları</h1>
 
-  <h2>Görünüm</h2>
-  <div class="card">
-    <div class="row">
-      <div class="text">Tema<div class="sub">Cam ve Buzlu arkayı gösterir, Gece mat siyahtır.</div></div>
-      <div class="seg" data-key="theme">
-        <button data-value="glass">Cam</button><button data-value="frost">Buzlu</button><button data-value="midnight">Gece</button>
+  <!-- One page is shown at a time; the tabs switch between them. -->
+  <nav class="tabs" id="tabs">
+    <button data-page="look" class="sel">Görünüm</button>
+    <button data-page="glass">Cam</button>
+    <button data-page="dock">Dock</button>
+    <button data-page="widgets">Widget'lar</button>
+    <button data-page="windows">Windows</button>
+    <button data-page="about">Hakkında</button>
+  </nav>
+
+  <section class="page" data-page="look">
+    <div class="card">
+      <div class="row">
+        <div class="text">Tema<div class="sub">Cam ve Buzlu arkayı gösterir, Gece mat siyahtır.</div></div>
+        <div class="seg" data-key="theme">
+          <button data-value="glass">Cam</button><button data-value="frost">Buzlu</button><button data-value="midnight">Gece</button>
+        </div>
+      </div>
+      <div class="row">
+        <div class="text">Vurgu rengi<div class="sub">Etkin uygulama çizgisi, göstergeler ve düğmeler.</div></div>
+        <div class="swatches" data-key="ui_accent" id="accents"></div>
+      </div>
+      <div class="row">
+        <div class="text">Dock boyutu</div>
+        <div class="seg" data-key="ui_dock_scale" data-type="number">
+          <button data-value="0.9">Küçük</button><button data-value="1">Normal</button><button data-value="1.2">Büyük</button>
+        </div>
+      </div>
+      <div class="row">
+        <div class="text">Konum</div>
+        <div class="seg" data-key="ui_align">
+          <button data-value="left">Sol</button><button data-value="center">Orta</button><button data-value="right">Sağ</button>
+        </div>
+      </div>
+      <div class="row">
+        <div class="text">Köşe yuvarlaklığı</div>
+        <input type="range" data-key="ui_radius" min="0" max="22" step="1">
       </div>
     </div>
-    <div class="row">
-      <div class="text">Canlı cam<div class="sub">Dock arkasındaki pencereyi gösterir. Açıkken dock ekran görüntülerinde çıkmaz.</div></div>
-      <button class="sw" data-key="live_glass" aria-label="Canlı cam"></button>
-    </div>
-    <div class="row">
-      <div class="text">Arka plan uygulamaları<div class="sub">Yukarı ok düğmesinin açtığı listenin görünümü.</div></div>
-      <div class="seg" data-key="tray_style">
-        <button data-value="list">İsimli liste</button><button data-value="grid">Yalnızca simgeler</button>
+  </section>
+
+  <section class="page" data-page="glass" hidden>
+    <div class="card">
+      <div class="row">
+        <div class="text">Canlı cam<div class="sub">Dock arkasındaki pencereyi gösterir. Açıkken dock ekran görüntülerinde çıkmaz. Kapalıyken cam yalnızca duvar kağıdını gösterir ve hiç işlemci kullanmaz.</div></div>
+        <button class="sw" data-key="live_glass" aria-label="Canlı cam"></button>
+      </div>
+      <div class="row">
+        <div class="text">Canlı cam kalitesi<div class="sub">Hafif daha az işlemci kullanır; Yüksek daha akıcı ve nettir.</div></div>
+        <div class="seg" data-key="ui_glass_quality">
+          <button data-value="low">Hafif</button><button data-value="balanced">Dengeli</button><button data-value="high">Yüksek</button>
+        </div>
+      </div>
+      <div class="row">
+        <div class="text">Bulanıklık<div class="sub">Solda berrak cam, sağda buzlu cam.</div></div>
+        <input type="range" data-key="ui_blur" min="0" max="250" step="5">
+      </div>
+      <div class="row">
+        <div class="text">Renk yoğunluğu<div class="sub">Camın üzerindeki tonun gücü. Yazılar zor okunuyorsa artır.</div></div>
+        <input type="range" data-key="ui_tint" min="0" max="200" step="5">
       </div>
     </div>
-  </div>
+  </section>
 
-  <h2>Dock'ta gösterilenler</h2>
-  <div class="card">
-    <div class="row"><div class="text">Sabitlenmiş uygulamalar</div><button class="sw" data-key="show_pinned" aria-label="Sabitlenmiş uygulamalar"></button></div>
-    <div class="row"><div class="text">CPU / RAM göstergesi</div><button class="sw" data-key="show_stats" aria-label="CPU / RAM göstergesi"></button></div>
-    <div class="row"><div class="text">Claude kullanımı</div><button class="sw" data-key="show_claude" aria-label="Claude kullanımı"></button></div>
-  </div>
+  <section class="page" data-page="dock" hidden>
+    <div class="card">
+      <div class="row"><div class="text">Sabitlenmiş uygulamalar<div class="sub">Windows görev çubuğuna sabitlediklerin, açık olmasalar da görünür.</div></div><button class="sw" data-key="show_pinned" aria-label="Sabitlenmiş uygulamalar"></button></div>
+      <div class="row"><div class="text">Ara düğmesi</div><button class="sw" data-key="ui_show_search" aria-label="Ara düğmesi"></button></div>
+      <div class="row"><div class="text">Görev görünümü düğmesi</div><button class="sw" data-key="ui_show_taskview" aria-label="Görev görünümü düğmesi"></button></div>
+      <div class="row"><div class="text">Arka plan uygulamaları oku</div><button class="sw" data-key="ui_show_tray" aria-label="Arka plan uygulamaları oku"></button></div>
+      <div class="row">
+        <div class="text">Arka plan uygulamaları görünümü</div>
+        <div class="seg" data-key="tray_style">
+          <button data-value="list">İsimli liste</button><button data-value="grid">Yalnızca simgeler</button>
+        </div>
+      </div>
+      <div class="row"><div class="text">Hızlı ayarlar düğmesi</div><button class="sw" data-key="ui_show_quick" aria-label="Hızlı ayarlar düğmesi"></button></div>
+      <div class="row"><div class="text">Bildirim zili</div><button class="sw" data-key="ui_show_bell" aria-label="Bildirim zili"></button></div>
+    </div>
+  </section>
 
-  <h2>Windows</h2>
-  <div class="card">
-    <div class="row">
-      <div class="text">Windows görev çubuğu<div class="sub">Kenarda çıksın: fare ekranın altına gelince görünür.</div></div>
-      <div class="seg" data-key="taskbar_mode">
-        <button data-value="hide">Tamamen gizli</button><button data-value="autohide">Kenarda çıksın</button>
+  <section class="page" data-page="widgets" hidden>
+    <div class="card">
+      <div class="row"><div class="text">Claude kullanımı<div class="sub">Bu bilgisayardaki Claude Code oturumlarının token sayısı.</div></div><button class="sw" data-key="show_claude" aria-label="Claude kullanımı"></button></div>
+      <div class="row"><div class="text">CPU / RAM göstergesi</div><button class="sw" data-key="show_stats" aria-label="CPU / RAM göstergesi"></button></div>
+      <div class="row"><div class="text">Pil<div class="sub">Yalnızca pili olan bilgisayarlarda görünür.</div></div><button class="sw" data-key="ui_show_battery" aria-label="Pil"></button></div>
+    </div>
+    <h2>Saat</h2>
+    <div class="card">
+      <div class="row"><div class="text">Saati göster</div><button class="sw" data-key="ui_show_clock" aria-label="Saati göster"></button></div>
+      <div class="row">
+        <div class="text">Saat biçimi</div>
+        <div class="seg" data-key="ui_clock">
+          <button data-value="auto">Windows'unki</button><button data-value="24">24 saat</button><button data-value="12">12 saat</button>
+        </div>
+      </div>
+      <div class="row"><div class="text">Saniyeyi göster</div><button class="sw" data-key="ui_clock_seconds" aria-label="Saniyeyi göster"></button></div>
+      <div class="row"><div class="text">Tarihi göster</div><button class="sw" data-key="ui_show_date" aria-label="Tarihi göster"></button></div>
+    </div>
+  </section>
+
+  <section class="page" data-page="windows" hidden>
+    <div class="card">
+      <div class="row">
+        <div class="text">Windows görev çubuğu<div class="sub">Kenarda çıksın: fare ekranın altına gelince görünür.</div></div>
+        <div class="seg" data-key="taskbar_mode">
+          <button data-value="hide">Tamamen gizli</button><button data-value="autohide">Kenarda çıksın</button>
+        </div>
+      </div>
+      <div class="row">
+        <div class="text">Pencerelere yer ayır<div class="sub">Ekranı kaplayan pencere dock'un üst çizgisinde biter. Kapalıyken pencereler tüm ekranı kullanır.</div></div>
+        <button class="sw" data-key="reserve_space" aria-label="Pencerelere yer ayır"></button>
+      </div>
+      <div class="row">
+        <div class="text">Windows ile başlat<div class="sub">Oturum açınca GlassBar kendiliğinden çalışır.</div></div>
+        <button class="sw" data-key="autostart" aria-label="Windows ile başlat"></button>
       </div>
     </div>
-    <div class="row">
-      <div class="text">Pencerelere yer ayır<div class="sub">Ekranı kaplayan pencere dock'un üst çizgisinde biter. Kapalıyken pencereler tüm ekranı kullanır.</div></div>
-      <button class="sw" data-key="reserve_space" aria-label="Pencerelere yer ayır"></button>
-    </div>
-    <div class="row">
-      <div class="text">Windows ile başlat<div class="sub">Oturum açınca GlassBar kendiliğinden çalışır.</div></div>
-      <button class="sw" data-key="autostart" aria-label="Windows ile başlat"></button>
-    </div>
-  </div>
+  </section>
 
-  <h2>Hakkında</h2>
-  <div class="card">
-    <div class="row">
-      <div class="text">GlassBar <span id="version"></span><div class="sub" id="update-state">Güncelleme denetlenmedi.</div></div>
-      <button class="btn" id="check">Denetle</button>
-      <button class="btn primary" id="download" hidden>İndir</button>
+  <section class="page" data-page="about" hidden>
+    <div class="card">
+      <div class="row">
+        <div class="text">GlassBar <span id="version"></span><div class="sub" id="update-state">Güncelleme denetlenmedi.</div></div>
+        <button class="btn" id="check">Denetle</button>
+        <button class="btn primary" id="download" hidden>İndir</button>
+      </div>
+      <div class="row">
+        <div class="text">Görünümü sıfırla<div class="sub">Renk, boyut, cam ve düğme seçeneklerini ilk haline döndürür.</div></div>
+        <button class="btn" id="reset">Sıfırla</button>
+      </div>
+      <div class="row">
+        <div class="text">GlassBar'ı kapat<div class="sub">Windows görev çubuğu eski haline döner.</div></div>
+        <button class="btn danger" id="quit">Kapat</button>
+      </div>
     </div>
-    <div class="row">
-      <div class="text">GlassBar'ı kapat<div class="sub">Windows görev çubuğu eski haline döner.</div></div>
-      <button class="btn danger" id="quit">Kapat</button>
-    </div>
-  </div>
+  </section>
 
+  <script src="options.js"></script>
   <script src="settings.js"></script>
 </body>
 </html>

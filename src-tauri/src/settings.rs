@@ -36,6 +36,10 @@ pub struct Settings {
     /// How the background-apps list looks: "list" (icon and name) or
     /// "grid" (icons only, like the Windows tray).
     pub tray_style: String,
+    /// Look-and-feel options that mostly concern the UI (accent colour,
+    /// dock size, which buttons to show...). Keys start with "ui_"; see
+    /// `DEFAULT_UI` in ui/options.js for the full list and defaults.
+    pub ui: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Settings {
@@ -50,7 +54,27 @@ impl Default for Settings {
             live_glass: true,
             autostart_set: false,
             tray_style: "list".into(),
+            ui: serde_json::Map::new(),
         }
+    }
+}
+
+impl Settings {
+    /// Dock size as a multiplier of the normal 44 px height.
+    pub fn dock_scale(&self) -> f64 {
+        self.ui
+            .get("ui_dock_scale")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0)
+            .clamp(0.8, 1.5)
+    }
+
+    pub fn glass_quality(&self) -> String {
+        self.ui
+            .get("ui_glass_quality")
+            .and_then(|v| v.as_str())
+            .unwrap_or("balanced")
+            .to_string()
     }
 }
 

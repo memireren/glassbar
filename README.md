@@ -13,6 +13,21 @@ Windows 11 için cam görünümlü, kendi yazdığımız görev çubuğu (dock).
 - Uygulamalar dock'a sığmayınca son ikonun sağında "…" düğmesi belirir; sığmayanlar yukarı açılan listede durur.
 - Sağ tık (dock'un boş yeri): kısa menü (Görev Yöneticisi, masaüstünü göster, GlassBar ayarları, kapat). Ayarlar ayrı bir pencerede açılır.
 - Arka plan uygulamaları listesi ayarlardan "yalnızca simgeler" görünümüne alınabilir.
+
+### Özelleştirme
+
+Ayarlar penceresi üstte sekmelere ayrılır:
+
+| Sekme | Neler var |
+| --- | --- |
+| Görünüm | Tema, vurgu rengi, dock boyutu (küçük / normal / büyük), konum (sol / orta / sağ), köşe yuvarlaklığı |
+| Cam | Canlı cam, kalitesi (hafif / dengeli / yüksek), bulanıklık, renk yoğunluğu |
+| Dock | Sabitlenmiş uygulamalar, ara / görev görünümü / hızlı ayarlar / zil düğmeleri, arka plan uygulamaları |
+| Widget'lar | Claude, CPU / RAM, pil, saat biçimi, saniye ve tarih |
+| Windows | Görev çubuğu modu, pencerelere yer ayırma, Windows ile başlatma |
+| Hakkında | Sürüm, güncelleme denetimi, görünümü sıfırlama, kapatma |
+
+Görünüm seçeneklerinin listesi ve varsayılanları `ui/options.js` içindedir. Yeni bir seçenek eklemek için oraya bir satır, `ui/settings.html` içine bir kontrol ve `ui/app.js` içindeki `applyOptions` fonksiyonuna uygulayan kodu eklemek yeterlidir; arka uçta değişiklik gerekmez.
 - Sağ tarafta Claude kullanımı, CPU / RAM, pil, hızlı ayarlar, bildirim merkezi ve saat var.
 - **Canlı cam:** dock, arkasındaki pencereyi ya da duvar kağıdını camın içinden gösterir; kenarlarda görüntüyü mercek gibi büker.
 - Ekranı kaplayan pencere dock'un üst çizgisinde biter (ayarlardan kapatılabilir; o zaman pencereler tüm ekranı kullanır ve dock üstlerinde durur).
@@ -164,6 +179,9 @@ etiket gönderilir ──> GitHub derler ──> Releases'e kurulum dosyası kon
 | `src-tauri/src/taskbar.rs` | Windows görev çubuğunu gizleme ve geri getirme |
 | `src-tauri/src/backdrop.rs` | Canlı cam için ekranın dock arkasındaki bölümünü yakalar |
 | `ui/glass.js` | Camı çizen WebGL shader (bulanıklık, kenar bükülmesi, parlama) |
+| `ui/options.js` | Görünüm seçenekleri ve varsayılanları (dock ve ayarlar penceresi ortak kullanır) |
+| `ui/settings.html`, `ui/settings.js` | Ayarlar penceresi |
+| `src-tauri/src/tray.rs` | Arka planda çalışan uygulamalar listesi |
 | `src-tauri/src/wallpaper.rs` | Canlı yakalama yokken kullanılan bulanık duvar kağıdı |
 | `src-tauri/src/claude.rs` | Claude Code token sayacı |
 | `scripts/publish-version.sh` | Güncelleme bildirimi için sürüm numarasını yayınlar |

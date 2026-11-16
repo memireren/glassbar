@@ -20,7 +20,7 @@
   let invoke, listen;
   let settings = {
     theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true,
-    show_claude: true, live_glass: true, reserve_space: true, tray_style: 'list',
+    show_claude: true, live_glass: true, reserve_space: true, tray_style: 'list', ui: {},
   };
   let autostart = false;
   let apps = [];                 // latest list from the backend
@@ -36,7 +36,13 @@
   // clips it to the rectangles sent here, so only the dock, the tooltip
   // and the open menu are visible and clickable.
 
-  const DOCK_RADIUS = 14; // must match --radius in style.css
+  // Must match DOCK_H and DOCK_GAP in src-tauri/src/dock.rs.
+  const DOCK_H = 44;
+  const DOCK_GAP = 4;
+  const opt = (key) => GlassOptions.get(settings, key);
+  // Size and corner radius follow the options; both in CSS px on screen.
+  const dockScale = () => Math.min(1.5, Math.max(0.8, Number(opt('ui_dock_scale')) || 1));
+  const dockRadius = () => Math.min(DOCK_H / 2, Math.max(0, Number(opt('ui_radius')))) * dockScale();
   let regionKey = '';
   let backdropKey = '';
   function rectOf(el, pad, radius) {
@@ -45,14 +51,14 @@
   }
   function syncRegions() {
     // The exact glass shapes, for the shader...
-    const shapes = [rectOf(dock, 0, DOCK_RADIUS)];
+    const shapes = [rectOf(dock, 0, dockRadius())];
     if (!tip.hidden) shapes.push(rectOf(tip, 0, 10));
     if (!panel.hidden) shapes.push(rectOf(panel, 0, 14));
     Glass.setShapes(shapes);
     syncBackdropRect(shapes);
 
     // ...and the same shapes with room for their shadows, for the window.
-    const rects = [rectOf(dock, 10, DOCK_RADIUS)];
+    const rects = [rectOf(dock, 10, dockRadius())];
     if (!tip.hidden) rects.push(rectOf(tip, 6, 10));
     if (!panel.hidden) rects.push(rectOf(panel, 10, 14));
     const key = rects.map((r) => [r.x, r.y, r.w, r.h].map(Math.round).join(',')).join('|');
@@ -226,7 +232,8 @@
   // When there are more apps than the dock has room for, the last ones
   // move into a list behind a "…" button at the end of the row.
 
-  const CELL = 40; // one app icon: 38px plus a 1px margin each side (style.css)
+  // One app icon: 38px plus a 1px margin each side (style.css), scaled.
+  const cellWidth = () => 40 * dockScale();
   let overflow = []; // apps currently behind the "…" button
 
   const moreBtn = document.createElement('button');
@@ -240,7 +247,7 @@
   // How many app icons fit next to everything else in the dock.
   function appCapacity() {
     const others = dock.getBoundingClientRect().width - appsEl.getBoundingClientRect().width;
-    return Math.max(0, Math.floor((window.innerWidth - 16 - others) / CELL));
+    return Math.max(0, Math.floor((window.innerWidth - 16 - others) / cellWidth()));
   }
 
   function openOverflowPanel() {
@@ -347,8 +354,18 @@
       if (overflow.length) openOverflowPanel();
       else closePanel();
     }
-    pulse();
+    // Most updates only change a title or which window has focus. The
+    // dock's shape then stays put and one check is enough; following the
+    // animation frame by frame is kept for when icons come or go.
+    const key = `${shown.map((a) => a.id).join('|')}#${overflow.length ? 1 : 0}`;
+    if (key !== layoutKey) {
+      layoutKey = key;
+      pulse();
+    } else {
+      syncRegions();
+    }
   }
+  let layoutKey = '';
 
   // The room for app icons changes when the screen or a widget changes
   // size; lay the row out again then (at most once per frame).
@@ -545,7 +562,7 @@
     btn.addEventListener('mouseleave', hideTip);
   }
 
-  const timeFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+  let timeFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
   const dateFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
   function tick() {
     const now = new Date();
@@ -590,8 +607,9 @@
     if (payload.version) version = payload.version;
     document.body.dataset.theme = settings.theme;
     Glass.setTheme(settings.theme);
+    applyOptions();
     if (settings.live_glass) {
-      syncBackdropRect([rectOf(dock, 0, DOCK_RADIUS)]);
+      syncBackdropRect([rectOf(dock, 0, dockRadius())]);
     } else {
       // Back to the wallpaper picture; ask again from scratch when re-enabled.
       Glass.clearLive();
@@ -600,6 +618,40 @@
     $('stats').hidden = !settings.show_stats;
     renderClaude();
     render();
+  }
+
+  // Look-and-feel options from the settings window (see options.js).
+  function applyOptions() {
+    const scale = dockScale();
+    root.style.setProperty('--dock-zoom', String(scale));
+    root.style.setProperty('--strip', `${DOCK_GAP + DOCK_H * scale}px`);
+    root.style.setProperty('--radius', `${Math.min(DOCK_H / 2, Math.max(0, Number(opt('ui_radius'))))}px`);
+    root.style.setProperty('--align', { left: 'flex-start', right: 'flex-end' }[opt('ui_align')] || 'center');
+    root.style.setProperty('--tint-k', String(Math.min(2, Math.max(0, Number(opt('ui_tint')) / 100))));
+    // An empty accent means "whatever the theme uses".
+    const accent = /^#[0-9a-f]{6}$/i.test(opt('ui_accent')) ? opt('ui_accent') : '';
+    if (accent) document.body.style.setProperty('--accent', accent);
+    else document.body.style.removeProperty('--accent');
+    Glass.setBlurScale(Math.min(3, Math.max(0, Number(opt('ui_blur')) / 100)));
+
+    const visible = {
+      'btn-search': 'ui_show_search', 'btn-taskview': 'ui_show_taskview', batt: 'ui_show_battery',
+      tray: 'ui_show_tray', 'btn-quick': 'ui_show_quick', 'btn-bell': 'ui_show_bell', clock: 'ui_show_clock',
+    };
+    for (const [id, key] of Object.entries(visible)) $(id).classList.toggle('off', !opt(key));
+    $('date').classList.toggle('off', !opt('ui_show_date'));
+
+    const clock = { hour: '2-digit', minute: '2-digit' };
+    if (opt('ui_clock_seconds')) clock.second = '2-digit';
+    if (opt('ui_clock') === '24') clock.hour12 = false;
+    if (opt('ui_clock') === '12') clock.hour12 = true;
+    timeFmt = new Intl.DateTimeFormat(undefined, clock);
+    tick();
+
+    // The dock may have changed size or shape.
+    regionKey = '';
+    layoutKey = '';
+    pulse(300);
   }
 
   // ------------------------------------------------------ Claude usage
@@ -946,7 +998,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.4.1' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.5.0' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [
@@ -959,6 +1011,7 @@
         case 'get_wallpaper': return { image: paintWall(), color: '#1d2430' };
         case 'set_setting':
           if (args.key === 'autostart') state.autostart = args.value;
+          else if (args.key.startsWith('ui_')) state.settings = { ...state.settings, ui: { ...state.settings.ui, [args.key]: args.value } };
           else state.settings = { ...state.settings, [args.key]: args.value };
           return { ...state };
         case 'activate':

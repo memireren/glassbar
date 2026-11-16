@@ -68,8 +68,11 @@ window.Glass = (() => {
     }
 
     vec3 backdrop(vec2 p) {
-      vec2 uv = (p - uLiveRect.xy) / uLiveRect.zw;
-      if (uHasLive > 0.5 && uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+      // Outside the captured area the nearest edge is repeated: a menu
+      // that just opened looks like a continuation of what is under the
+      // dock until the next live picture covers it.
+      if (uHasLive > 0.5) {
+        vec2 uv = clamp((p - uLiveRect.xy) / uLiveRect.zw, 0.0, 1.0);
         return texture2D(uLive, uv).bgr;
       }
       if (uHasWall > 0.5) {
@@ -156,6 +159,7 @@ window.Glass = (() => {
   let shapesKey = '';
   let theme = THEMES.glass;
   let enabled = true;
+  let blurScale = 1;
   let mouse = [-1e5, -1e5];
   let queued = false;
   let ok = false;
@@ -227,7 +231,9 @@ window.Glass = (() => {
   }
 
   function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // The glass is a blurred picture: drawing it at more than 1.5x gains
+    // nothing visible and costs fill rate on high-DPI screens.
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     const w = Math.round(window.innerWidth * dpr);
     const h = Math.round(window.innerHeight * dpr);
     if (canvas.width !== w || canvas.height !== h) {
@@ -273,7 +279,7 @@ window.Glass = (() => {
     gl.uniform1f(u.uHasLive, hasLive ? 1 : 0);
     gl.uniform1f(u.uHasWall, hasWall ? 1 : 0);
     gl.uniform3f(u.uFlat, flat[0], flat[1], flat[2]);
-    gl.uniform1f(u.uBlur, theme.blur);
+    gl.uniform1f(u.uBlur, theme.blur * blurScale);
     gl.uniform1f(u.uBezel, theme.bezel);
     gl.uniform1f(u.uRefract, theme.refract);
     gl.uniform1f(u.uDim, theme.dim);
@@ -354,6 +360,13 @@ window.Glass = (() => {
         requestDraw();
       };
       img.src = src;
+    },
+
+    // 1 = the theme's own blur, 0 = clear glass, 2 = twice as soft.
+    setBlurScale(k) {
+      if (k === blurScale) return;
+      blurScale = k;
+      requestDraw();
     },
 
     setMouse(x, y) {

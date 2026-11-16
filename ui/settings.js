@@ -1,15 +1,22 @@
 // The settings window. Reads the current settings from the backend and
 // writes each change at once; the backend then tells the dock.
+//
+// Controls are plain HTML with a `data-key`: switches (.sw), choices
+// (.seg), sliders (input[type=range]) and colour dots (.swatches). Keys
+// starting with "ui_" are look-and-feel options with defaults in
+// options.js; the rest are fields of the backend's Settings struct.
 
 (() => {
   'use strict';
 
   const TAURI = window.__TAURI__;
   // Opened in a plain browser there is no backend: keep values in memory.
-  const mock = { settings: { theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true, show_claude: true, live_glass: true, reserve_space: true, tray_style: 'list' }, autostart: true, version: '0.4.1' };
+  const mock = { settings: { theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true, show_claude: true, live_glass: true, reserve_space: true, tray_style: 'list', ui: {} }, autostart: true, version: '0.5.0' };
   const invoke = TAURI ? TAURI.core.invoke : async (cmd, args = {}) => {
     if (cmd === 'set_setting') {
       if (args.key === 'autostart') mock.autostart = args.value;
+      else if (args.key === 'ui_reset') mock.settings.ui = {};
+      else if (args.key.startsWith('ui_')) mock.settings.ui[args.key] = args.value;
       else mock.settings[args.key] = args.value;
     }
     return JSON.parse(JSON.stringify(mock));
@@ -18,28 +25,80 @@
   // Must match UPDATE_URL in app.js.
   const UPDATE_URL = 'https://gist.githubusercontent.com/memireren/791716722a29bef321b0ef58b7c94351/raw/glassbar-latest.json';
   let version = '';
+  let dragging = null; // slider being moved; not overwritten meanwhile
+
+  const valueOf = (payload, key) => {
+    if (key === 'autostart') return !!payload.autostart;
+    if (key.startsWith('ui_')) return GlassOptions.get(payload.settings, key);
+    return payload.settings[key];
+  };
 
   function show(payload) {
     if (!payload || !payload.settings) return;
     version = payload.version || version;
     document.body.dataset.theme = payload.settings.theme;
+    const accent = GlassOptions.get(payload.settings, 'ui_accent');
+    if (accent) document.body.style.setProperty('--accent', accent);
+    else document.body.style.removeProperty('--accent');
     document.getElementById('version').textContent = version;
-    const values = { ...payload.settings, autostart: !!payload.autostart };
+
     for (const el of document.querySelectorAll('.sw[data-key]')) {
-      el.classList.toggle('on', !!values[el.dataset.key]);
+      el.classList.toggle('on', !!valueOf(payload, el.dataset.key));
     }
-    for (const seg of document.querySelectorAll('.seg[data-key]')) {
-      for (const b of seg.children) b.classList.toggle('sel', b.dataset.value === values[seg.dataset.key]);
+    for (const group of document.querySelectorAll('.seg[data-key], .swatches[data-key]')) {
+      const current = String(valueOf(payload, group.dataset.key));
+      for (const b of group.children) b.classList.toggle('sel', b.dataset.value === current);
+    }
+    for (const el of document.querySelectorAll('input[type="range"][data-key]')) {
+      if (el !== dragging) el.value = valueOf(payload, el.dataset.key);
     }
   }
 
   const set = async (key, value) => show(await invoke('set_setting', { key, value }));
 
+  // Colour dots
+  const accents = document.getElementById('accents');
+  for (const [color, name] of GlassOptions.ACCENTS) {
+    const b = document.createElement('button');
+    b.dataset.value = color;
+    b.title = name;
+    b.setAttribute('aria-label', name);
+    if (color) b.style.backgroundColor = color;
+    else b.className = 'theme';
+    accents.appendChild(b);
+  }
+
   for (const el of document.querySelectorAll('.sw[data-key]')) {
     el.addEventListener('click', () => set(el.dataset.key, !el.classList.contains('on')));
   }
-  for (const seg of document.querySelectorAll('.seg[data-key]')) {
-    for (const b of seg.children) b.addEventListener('click', () => set(seg.dataset.key, b.dataset.value));
+  for (const group of document.querySelectorAll('.seg[data-key], .swatches[data-key]')) {
+    const numeric = group.dataset.type === 'number';
+    for (const b of group.children) {
+      b.addEventListener('click', () => set(group.dataset.key, numeric ? Number(b.dataset.value) : b.dataset.value));
+    }
+  }
+  // Sliders apply while being dragged, at most every 60 ms.
+  for (const el of document.querySelectorAll('input[type="range"][data-key]')) {
+    let timer = 0;
+    const send = () => { timer = 0; set(el.dataset.key, Number(el.value)); };
+    el.addEventListener('input', () => {
+      dragging = el;
+      if (!timer) timer = setTimeout(send, 60);
+    });
+    el.addEventListener('change', () => {
+      clearTimeout(timer);
+      dragging = null;
+      send();
+    });
+  }
+
+  // Tabs
+  const tabs = document.getElementById('tabs');
+  for (const tab of tabs.children) {
+    tab.addEventListener('click', () => {
+      for (const t of tabs.children) t.classList.toggle('sel', t === tab);
+      for (const page of document.querySelectorAll('.page')) page.hidden = page.dataset.page !== tab.dataset.page;
+    });
   }
 
   function isNewer(a, b) {
@@ -68,6 +127,7 @@
     }
   });
   document.getElementById('download').addEventListener('click', () => invoke('open_releases'));
+  document.getElementById('reset').addEventListener('click', () => set('ui_reset', true));
   document.getElementById('quit').addEventListener('click', () => invoke('quit'));
   document.addEventListener('contextmenu', (e) => e.preventDefault());
 
