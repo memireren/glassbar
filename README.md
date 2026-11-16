@@ -34,7 +34,7 @@ Kutucuk, bu bilgisayardaki Claude Code oturum kayıtlarını (`%USERPROFILE%\.cl
 
 Kurmadan denemek için aynı sayfadaki `GlassBar-portable.exe` tek başına da çalışır.
 
-Yeni sürüm kurarken eskisini kaldırmana gerek yok: kurulum dosyası çalışan dock'u kapatır, görev çubuğunu geri getirir ve üzerine kurar.
+Yeni sürüm kurarken eskisini kaldırmana gerek yok. Kurulum dosyası bilgisayarda GlassBar'ı bulursa güncelleme olarak davranır: soru sormaz, yalnızca bir ilerleme çubuğu gösterir, ayarlarını korur ve dock'u yeniden başlatır. (0.2.2 ve sonraki kurulum dosyaları böyle çalışır.)
 
 ## Geri alma
 

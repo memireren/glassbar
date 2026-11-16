@@ -911,7 +911,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.2.1' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.2.2' };
         case 'get_claude': return claudeStats;
         case 'get_state': return list;
         case 'get_icon': return icons[args.key] || null;
