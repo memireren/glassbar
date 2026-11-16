@@ -21,6 +21,18 @@ pub struct Settings {
     pub taskbar_mode: String,
     pub show_pinned: bool,
     pub show_stats: bool,
+    pub show_claude: bool,
+    /// Keep a strip at the bottom of the screen free, so maximised windows
+    /// end exactly at the dock's top edge. Off: windows use the whole
+    /// screen and the dock floats over them.
+    pub reserve_space: bool,
+    /// Show what is really behind the dock (captured live) instead of only
+    /// the wallpaper.
+    pub live_glass: bool,
+    /// "Start with Windows" has been switched on once. It is on by
+    /// default, but only applied a single time so that turning it off in
+    /// the menu sticks.
+    pub autostart_set: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +42,10 @@ impl Default for Settings {
             taskbar_mode: "hide".into(),
             show_pinned: true,
             show_stats: true,
+            show_claude: true,
+            reserve_space: true,
+            live_glass: true,
+            autostart_set: false,
         }
     }
 }

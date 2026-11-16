@@ -21,7 +21,9 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGN_OR,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
@@ -34,23 +36,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
 
+use crate::backdrop;
+use crate::claude::{self, ClaudeStats};
 use crate::settings::{self, Settings};
 use crate::sysinfo::Sampler;
 use crate::winlist::{AppEntry, Tracker};
 use crate::{icons, shell, taskbar, util, wallpaper, winlist};
 
 /// Height of the screen strip reserved for the dock, in logical pixels:
-/// 8 gap + 56 dock + 8 gap. Must match --strip in ui/style.css.
-pub const STRIP_H: f64 = 72.0;
+/// 4 gap below + 44 dock, nothing above, so a maximised window ends exactly
+/// at the dock's top edge. 48 is also the height of the Windows 11 taskbar,
+/// which keeps desktop icons where they were. Must match --strip in
+/// ui/style.css.
+pub const STRIP_H: f64 = 48.0;
 /// Height of the whole (mostly invisible) window, in logical pixels.
-pub const WIN_H: f64 = 440.0;
+pub const WIN_H: f64 = 560.0;
 const APPBAR_MSG: u32 = WM_APP + 77;
+/// Where "new version" in the dock sends the user. The repo is private, so
+/// this opens in their browser, where they are signed in to GitHub.
+const RELEASES_URL: &str = "https://github.com/memireren/glassbar/releases/latest";
 /// Id of the "TaskbarCreated" message Explorer broadcasts when it (re)starts.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -116,6 +126,7 @@ pub struct Shared {
     snapshot: Mutex<Vec<AppEntry>>,
     launch: Mutex<HashMap<String, String>>,
     wallpaper: Mutex<Option<WallPayload>>,
+    claude: Mutex<Option<ClaudeStats>>,
     wake_tx: SyncSender<()>,
 }
 
@@ -187,20 +198,34 @@ fn layout(s: &Shared) {
             SWP_NOACTIVATE,
         );
         if s.ready.load(Ordering::SeqCst) && !s.cleaned.load(Ordering::SeqCst) {
+            let reserve = s.settings.lock().unwrap().reserve_space;
             let mut abd = appbar_data(hwnd);
-            if !s.appbar_registered.swap(true, Ordering::SeqCst) {
-                SHAppBarMessage(ABM_NEW, &mut abd);
+            if reserve {
+                if !s.appbar_registered.swap(true, Ordering::SeqCst) {
+                    SHAppBarMessage(ABM_NEW, &mut abd);
+                }
+                abd.uEdge = ABE_BOTTOM;
+                abd.rc = RECT {
+                    left: g.left,
+                    top: g.bottom - g.strip_h(),
+                    right: g.right,
+                    bottom: g.bottom,
+                };
+                SHAppBarMessage(ABM_SETPOS, &mut abd);
+            } else if s.appbar_registered.swap(false, Ordering::SeqCst) {
+                SHAppBarMessage(ABM_REMOVE, &mut abd);
             }
-            abd.uEdge = ABE_BOTTOM;
-            abd.rc = RECT {
-                left: g.left,
-                top: g.bottom - g.strip_h(),
-                right: g.right,
-                bottom: g.bottom,
-            };
-            SHAppBarMessage(ABM_SETPOS, &mut abd);
         }
     }
+    // The live glass keeps a picture of exactly the band this window covers.
+    let (mon_w, mon_h) = ((g.right - g.left).max(0) as u32, (g.bottom - g.top).max(0) as u32);
+    backdrop::set_band(backdrop::Band {
+        px: [0, mon_h.saturating_sub(g.win_h().max(0) as u32), mon_w, mon_h],
+        scale: g.scale() as f32,
+        // About half a CSS pixel per kept pixel at any display scaling.
+        factor: (2.0 * g.scale()).round().max(1.0) as u32,
+    });
+
     let changed = {
         let mut cur = s.geometry.lock().unwrap();
         let changed = *cur != g;
@@ -245,6 +270,78 @@ fn apply_regions(s: &Shared, rects: &[RectIn]) {
         }
         // The system owns `total` from here on.
         SetWindowRgn(hwnd, Some(total), true);
+    }
+}
+
+/// Hides the dock from screen capture (or shows it again). Needed for the
+/// live glass: without it the dock would capture its own picture. Must run
+/// on the window's own thread.
+fn set_capture_exclusion(s: &Shared) {
+    let on = s.settings.lock().unwrap().live_glass;
+    unsafe {
+        let res = SetWindowDisplayAffinity(
+            HWND(s.hwnd as _),
+            if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
+        );
+        if let Err(e) = res {
+            util::log(format!("capture exclusion ({}) failed: {}", on, e));
+        }
+    }
+}
+
+/// Starts or stops the live capture so that it runs exactly while the
+/// glass can use it: UI loaded, setting on, dock not hidden by a
+/// fullscreen app (no point taxing a game for a dock nobody sees).
+fn sync_backdrop(s: &Shared, retry_at: &mut Option<Instant>) {
+    let want = s.ready.load(Ordering::SeqCst)
+        && !s.cleaned.load(Ordering::SeqCst)
+        && !s.hidden_for_fullscreen.load(Ordering::SeqCst)
+        && s.settings.lock().unwrap().live_glass;
+    let running = backdrop::is_running();
+    if running && backdrop::has_died() {
+        util::log("backdrop: live capture ended unexpectedly");
+        backdrop::stop(); // logs the reason
+        *retry_at = Some(Instant::now() + Duration::from_secs(120));
+        return;
+    }
+    if want && !running {
+        if retry_at.map(|t| Instant::now() < t).unwrap_or(false) {
+            return;
+        }
+        match backdrop::start() {
+            Ok(()) => util::log("backdrop: live capture started"),
+            Err(e) => {
+                // The glass falls back to the wallpaper. Try again later
+                // rather than on every tick.
+                util::log(format!("backdrop: live capture unavailable: {}", e));
+                *retry_at = Some(Instant::now() + Duration::from_secs(120));
+            }
+        }
+    } else if !want && running {
+        backdrop::stop();
+        util::log("backdrop: live capture stopped");
+    }
+}
+
+/// Writes what Windows has at the bottom-left corner of the screen to the
+/// log: is it the desktop, the old taskbar, something else?
+fn log_bottom_corner(s: &Shared) {
+    let g = *s.geometry.lock().unwrap();
+    unsafe {
+        let at = WindowFromPoint(POINT { x: g.left + 30, y: g.bottom - 12 });
+        let mut r = RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(at, &mut r);
+        util::log(format!(
+            "diag: bottom-left corner belongs to class {:?} rect=({},{})-({},{}) | {} | appbar={} live={}",
+            winlist::class_name(at),
+            r.left,
+            r.top,
+            r.right,
+            r.bottom,
+            taskbar::describe(),
+            s.appbar_registered.load(Ordering::SeqCst),
+            backdrop::is_running(),
+        ));
     }
 }
 
@@ -352,6 +449,8 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
     let mut tracker = Tracker::new(s.own_pid);
     let mut last_json = String::new();
     let mut last_slow: Option<Instant> = None;
+    let mut backdrop_retry: Option<Instant> = None;
+    let mut diag_left = 2u32;
 
     loop {
         let _ = rx.recv_timeout(Duration::from_millis(700));
@@ -370,6 +469,10 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
             tracker.refresh_pinned();
             taskbar::ensure();
             ensure_styles(own);
+            if diag_left > 0 && s.ready.load(Ordering::SeqCst) {
+                diag_left -= 1;
+                log_bottom_corner(&s);
+            }
             // Resolution or scaling changed: move the window to match.
             if primary_geometry() != *s.geometry.lock().unwrap() {
                 let s2 = s.clone();
@@ -399,6 +502,8 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
                 }
             }
         }
+
+        sync_backdrop(&s, &mut backdrop_retry);
 
         let built = tracker.build(own, s.last_active.load(Ordering::SeqCst));
         s.last_active.store(built.active, Ordering::SeqCst);
@@ -486,6 +591,39 @@ fn slow_thread(s: Arc<Shared>) {
     }
 }
 
+/// Adds up Claude Code token use from the local transcripts every 30 s.
+/// Only the lines added since the last pass are read.
+fn claude_thread(s: Arc<Shared>) {
+    unsafe {
+        // The first pass can read a lot of disk; stay out of the way.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+    let mut scanner = claude::Scanner::default();
+    let mut last: Option<ClaudeStats> = None;
+    let mut tick = 0u64;
+    loop {
+        let enabled = s.settings.lock().unwrap().show_claude;
+        let active = s.ready.load(Ordering::SeqCst) && !s.cleaned.load(Ordering::SeqCst);
+        if enabled && active && (last.is_none() || tick % 6 == 0) {
+            let stats = scanner.refresh(util::local_offset_secs());
+            if last.as_ref() != Some(&stats) {
+                if last.is_none() {
+                    util::log(format!(
+                        "claude: transcripts {} ({} tokens in the last 7 days)",
+                        if stats.available { "found" } else { "not found" },
+                        stats.week_tokens
+                    ));
+                }
+                *s.claude.lock().unwrap() = Some(stats.clone());
+                let _ = s.app.emit("claude", &stats);
+                last = Some(stats);
+            }
+        }
+        tick += 1;
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
 // ----------------------------------------------------------------- setup
 
 pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -511,6 +649,7 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         snapshot: Mutex::new(Vec::new()),
         launch: Mutex::new(HashMap::new()),
         wallpaper: Mutex::new(None),
+        claude: Mutex::new(None),
         wake_tx: tx,
     });
     let _ = SHARED.set(s.clone());
@@ -523,6 +662,23 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             util::log("init: could not subclass the dock window");
         }
     }
+    // "Start with Windows" is on by default; applied once so that turning
+    // it off later is respected.
+    {
+        let mut st = s.settings.lock().unwrap();
+        if !st.autostart_set {
+            settings::set_autostart(true);
+            st.autostart_set = true;
+            settings::save(&st);
+        }
+    }
+
+    let events = app.handle().clone();
+    backdrop::init(move |seq| {
+        let _ = events.emit("backdrop", seq);
+    });
+    set_capture_exclusion(&s);
+
     layout(&s);
     apply_regions(&s, &[]); // just the strip until the UI reports its shape
     // Shown right away (it is transparent until the UI paints) so the web
@@ -548,6 +704,8 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     std::thread::spawn(hook_thread);
     let s2 = s.clone();
     std::thread::spawn(move || slow_thread(s2));
+    let s3 = s.clone();
+    std::thread::spawn(move || claude_thread(s3));
 
     util::log(format!("init: dock window ready, hwnd={:#x}", s.hwnd));
     Ok(())
@@ -578,6 +736,7 @@ fn settings_json(s: &Shared) -> serde_json::Value {
     serde_json::json!({
         "settings": *s.settings.lock().unwrap(),
         "autostart": settings::autostart_enabled(),
+        "live": backdrop::is_running(),
         "strip_h": STRIP_H,
         "win_h": WIN_H,
         "version": env!("CARGO_PKG_VERSION"),
@@ -628,6 +787,37 @@ pub fn get_icon(key: String) -> Option<String> {
 #[tauri::command]
 pub fn get_wallpaper() -> Option<WallPayload> {
     shared().and_then(|s| s.wallpaper.lock().unwrap().clone())
+}
+
+#[tauri::command]
+pub fn get_claude() -> Option<ClaudeStats> {
+    shared().and_then(|s| s.claude.lock().unwrap().clone())
+}
+
+/// The UI says which part of the dock window it wants a live picture of
+/// (CSS pixels, relative to the window).
+#[tauri::command]
+pub fn set_backdrop_rect(x: f64, y: f64, w: f64, h: f64) {
+    if w > 0.0 && h > 0.0 {
+        backdrop::set_target(Some([x as f32, y as f32, w as f32, h as f32]));
+    } else {
+        backdrop::set_target(None);
+    }
+}
+
+/// The newest live picture as raw bytes (see `backdrop::latest_frame`),
+/// empty when the UI already has it.
+#[tauri::command]
+pub fn backdrop_frame(after: u32) -> tauri::ipc::Response {
+    tauri::ipc::Response::new(backdrop::latest_frame(after))
+}
+
+/// Opens the download page for the newest release in the user's browser.
+/// The address is fixed here: nothing the UI or the network says can make
+/// the dock open a different one.
+#[tauri::command]
+pub fn open_releases() {
+    shell::open(RELEASES_URL);
 }
 
 /// A click on an app's window: focus it, or minimise it if it already has
@@ -702,10 +892,23 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
             }
             ("show_pinned", serde_json::Value::Bool(v)) => st.show_pinned = *v,
             ("show_stats", serde_json::Value::Bool(v)) => st.show_stats = *v,
+            ("show_claude", serde_json::Value::Bool(v)) => st.show_claude = *v,
+            ("reserve_space", serde_json::Value::Bool(v)) => st.reserve_space = *v,
+            ("live_glass", serde_json::Value::Bool(v)) => st.live_glass = *v,
             ("autostart", serde_json::Value::Bool(v)) => settings::set_autostart(*v),
             _ => util::log(format!("set_setting: ignored {}={}", key, value)),
         }
         settings::save(&st);
+    }
+    // These two change how the window itself behaves; apply them on its
+    // own thread, after the settings lock is released.
+    if key == "reserve_space" || key == "live_glass" {
+        let s2 = s.clone();
+        let _ = s.app.run_on_main_thread(move || {
+            layout(&s2);
+            set_capture_exclusion(&s2);
+        });
+        wake();
     }
     settings_json(&s)
 }

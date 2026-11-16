@@ -10,8 +10,20 @@ Windows 11 için cam görünümlü, kendi yazdığımız görev çubuğu (dock).
 - Orta tık veya Shift + tık: uygulamadan yeni pencere açar.
 - Sağ tık (ikon): pencere listesi, yeni pencere, kapat.
 - Sağ tık (dock'un boş yeri): tema, görev çubuğu modu, Windows ile başlat, kapat.
-- Sağ tarafta CPU / RAM, pil, hızlı ayarlar ve saat var.
+- Sağ tarafta Claude kullanımı, CPU / RAM, pil, hızlı ayarlar, bildirim merkezi ve saat var.
+- **Canlı cam:** dock, arkasındaki pencereyi ya da duvar kağıdını camın içinden gösterir; kenarlarda görüntüyü mercek gibi büker.
+- Ekranı kaplayan pencere dock'un üst çizgisinde biter (ayarlardan kapatılabilir; o zaman pencereler tüm ekranı kullanır ve dock üstlerinde durur).
+- Windows ile birlikte başlar (ayarlardan kapatılabilir).
+- Yeni sürüm çıkınca dock'ta mavi bir ok belirir; tıklayınca indirme sayfası açılır.
 - Tam ekran oyun veya video açılınca kendini gizler.
+
+### Claude kullanımı
+
+Kutucuk, bu bilgisayardaki Claude Code oturum kayıtlarını (`%USERPROFILE%\.claude\projects`) toplayarak son 5 saatte ve son 7 günde harcanan token sayısını gösterir. Tıklayınca model dökümü açılır.
+
+- Claude giriş bilgisini okumaz ve internete bağlanmaz. Anthropic, giriş bilgisinin başka araçlarda kullanılmasına izin vermiyor.
+- Bu yüzden plan limitinin yüzdesini gösteremez ve yalnızca bu bilgisayarda yapılan işi sayar. 5 saatlik oturum, yerel kayıtlardan yapılan bir tahmindir.
+- Üstteki toplamlara önbellek okumaları dahil değildir (ham toplamın %95'inden fazlasını oluştururlar); panelde ayrıca gösterilir.
 
 ## Kurulum (Windows)
 
@@ -44,9 +56,10 @@ Eski hale dönmenin yolları:
 
 Günlük dosyası: `%APPDATA%\com.glassbar.dock\glassbar.log`. Bir şey çalışmazsa bu dosyanın içeriği nedenini gösterir.
 
-## Bilinen sınırlar (v0.1)
+## Bilinen sınırlar
 
-- Cam efekti duvar kağıdını bulanıklaştırır. Dock'un arkasına sürüklenen bir pencere camın içinden görünmez. Dock kendi şeridini ayırdığı için normalde arkasında zaten duvar kağıdı olur.
+- **Canlı cam açıkken dock ekran görüntülerinde ve ekran kayıtlarında görünmez.** Cam, ekranı sürekli yakalayarak çalışır; dock kendi görüntüsünü yakalamasın diye yakalamadan gizlenir. Ekran görüntüsünde dock'u görmek için ayarlardan "Canlı cam"ı kapat (o zaman cam yalnızca duvar kağıdını gösterir).
+- Canlı cam, ekranda bir şey hareket ettiği sürece biraz işlemci kullanır; ekran durgunken hiç çalışmaz. Windows 11 gerektirir; başlatılamazsa cam duvar kağıdına döner.
 - "Tamamen gizli" modda Windows'un bildirim alanı simgelerine (saat yanındaki küçük simgeler) ulaşılamaz. "Kenarda çıksın" modunda fare ekranın altına gelince Windows görev çubuğu çıkar.
 - Dock yalnızca ana ekranda görünür.
 - Yönetici olarak çalışan pencereleri küçültemeyebilir (yönetici izni olmadığı için).
@@ -84,6 +97,14 @@ git push origin v0.2.0
 
 Birkaç dakika sonra kurulum dosyası Releases sayfasında olur. Etiket ile `Cargo.toml` sürümü uyuşmazsa derleme durur.
 
+4. Derleme bittikten sonra kurulu kopyalara haber ver:
+
+```bash
+./scripts/publish-version.sh
+```
+
+Repo gizli olduğu için uygulama GitHub'a sürüm soramaz. Bunun yerine liste dışı bir gist'teki tek satırlık dosyayı okur; bu betik oraya `Cargo.toml` içindeki sürümü yazar. Dock'ta "yeni sürüm" oku bundan sonra belirir.
+
 Sürüm yayınlamadan sadece derlemek için: Actions → Release → **Run workflow**. Dosyalar o çalıştırmanın altına eklenir.
 
 ### Arayüz önizlemesi
@@ -96,6 +117,10 @@ Arayüzü tarayıcıda sahte verilerle görmek için `ui/index.html` dosyasını
 | `src-tauri/src/dock.rs` | Pencere, tıklanabilir bölge, komutlar, arka plan iş parçacıkları |
 | `src-tauri/src/winlist.rs` | Açık pencereler ve sabitlenmiş uygulamalar |
 | `src-tauri/src/taskbar.rs` | Windows görev çubuğunu gizleme ve geri getirme |
-| `src-tauri/src/wallpaper.rs` | Cam efekti için bulanık duvar kağıdı |
+| `src-tauri/src/backdrop.rs` | Canlı cam için ekranın dock arkasındaki bölümünü yakalar |
+| `ui/glass.js` | Camı çizen WebGL shader (bulanıklık, kenar bükülmesi, parlama) |
+| `src-tauri/src/wallpaper.rs` | Canlı yakalama yokken kullanılan bulanık duvar kağıdı |
+| `src-tauri/src/claude.rs` | Claude Code token sayacı |
+| `scripts/publish-version.sh` | Güncelleme bildirimi için sürüm numarasını yayınlar |
 | `src-tauri/src/icons.rs` | Uygulama ikonları |
 | `src-tauri/windows/hooks.nsh` | Kurulum ve kaldırma adımları |

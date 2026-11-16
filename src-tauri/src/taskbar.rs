@@ -108,6 +108,31 @@ pub fn ensure() {
     }
 }
 
+/// One line about the real taskbar for the log, to help explain reports
+/// like "there is still a bar at the bottom".
+pub fn describe() -> String {
+    match tray() {
+        None => "taskbar window not found".to_string(),
+        Some(h) => {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            let visible = unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
+                IsWindowVisible(h).as_bool()
+            };
+            format!(
+                "taskbar visible={} rect=({},{})-({},{}) autohide={} mode={}",
+                visible,
+                r.left,
+                r.top,
+                r.right,
+                r.bottom,
+                autohide_on(),
+                MODE.load(Ordering::SeqCst)
+            )
+        }
+    }
+}
+
 /// Windows re-shows the taskbar on its own now and then (opening Start, for
 /// example). Called on every window event to hide it again in "hide" mode.
 pub fn enforce() {

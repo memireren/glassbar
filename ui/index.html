@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body data-theme="glass">
+  <!-- The glass is painted here, behind everything else (see glass.js) -->
+  <canvas id="glass"></canvas>
   <div id="stage">
     <!-- Name of the app under the pointer -->
     <div id="tip" class="glass pop" hidden></div>
@@ -32,6 +34,13 @@
       <div class="sep"></div>
 
       <div class="sec" id="widgets">
+        <button class="claude" id="claude" hidden aria-label="Claude kullanımı">
+          <svg viewBox="0 0 20 20" width="18" height="18" class="spark"><path d="M10 1.2c.55 4.75 4.05 8.25 8.8 8.8-4.75.55-8.25 4.05-8.8 8.8-.55-4.75-4.05-8.25-8.8-8.8 4.75-.55 8.25-4.05 8.8-8.8z"/></svg>
+          <span class="cl-rows">
+            <span class="row"><span class="k">5 sa</span><span class="v" id="cl-session">–</span></span>
+            <span class="row"><span class="k">7 gün</span><span class="v" id="cl-week">–</span></span>
+          </span>
+        </button>
         <div class="stats" id="stats">
           <div class="row"><span class="k">CPU</span><i class="bar"><b id="cpu-bar"></b></i><span class="v" id="cpu-v">–</span></div>
           <div class="row"><span class="k">RAM</span><i class="bar"><b id="mem-bar"></b></i><span class="v" id="mem-v">–</span></div>
@@ -43,13 +52,20 @@
         <button class="btn" data-action="quick" data-tip="Hızlı ayarlar (ağ, ses)" aria-label="Hızlı ayarlar">
           <svg viewBox="0 0 20 20" width="19" height="19" class="line"><path d="M3 6h7.2M14.4 6H17M3 14h2.6M9.8 14H17"/><circle cx="12.3" cy="6" r="2.1"/><circle cx="7.7" cy="14" r="2.1"/></svg>
         </button>
-        <button class="clock" data-action="notifications" data-tip="Bildirimler ve takvim">
+        <button class="btn" data-action="notifications" data-tip="Bildirim merkezi" aria-label="Bildirim merkezi">
+          <svg viewBox="0 0 20 20" width="18" height="18" class="line"><path d="M5 8.4a5 5 0 0 1 10 0c0 3.6 1.5 4.7 1.5 5.6h-13c0-.9 1.5-2 1.5-5.6zM8.2 16.6a2 2 0 0 0 3.6 0"/></svg>
+        </button>
+        <button class="btn update" id="update" hidden aria-label="Yeni sürüm var">
+          <svg viewBox="0 0 20 20" width="21" height="21"><circle class="disc" cx="10" cy="10" r="8.4"/><path class="arrow" d="M10 14.2V6.6M6.7 9.7 10 6.4l3.3 3.3"/></svg>
+        </button>
+        <button class="clock" data-action="notifications" data-tip="Takvim ve bildirimler">
           <span id="time">--:--</span>
           <span id="date"></span>
         </button>
       </div>
     </div>
   </div>
+  <script src="glass.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -5,6 +5,8 @@
 
 #![windows_subsystem = "windows"]
 
+mod backdrop;
+mod claude;
 mod dock;
 mod icons;
 mod settings;
@@ -56,6 +58,10 @@ fn main() {
             dock::get_state,
             dock::get_icon,
             dock::get_wallpaper,
+            dock::get_claude,
+            dock::set_backdrop_rect,
+            dock::backdrop_frame,
+            dock::open_releases,
             dock::activate,
             dock::close_window,
             dock::launch,

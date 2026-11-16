@@ -5,7 +5,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
 /// Must match `identifier` in tauri.conf.json: the uninstaller's
 /// "delete app data" option removes exactly this folder.
@@ -53,6 +54,24 @@ pub fn log(msg: impl AsRef<str>) {
             msg.as_ref()
         );
     }
+}
+
+/// Local time minus UTC, in seconds (10800 for UTC+3).
+pub fn local_offset_secs() -> i64 {
+    let secs = |t: SYSTEMTIME| {
+        crate::claude::civil_to_secs(
+            t.wYear as i64,
+            t.wMonth as i64,
+            t.wDay as i64,
+            t.wHour as i64,
+            t.wMinute as i64,
+            t.wSecond as i64,
+        )
+    };
+    let diff = unsafe { secs(GetLocalTime()) - secs(GetSystemTime()) };
+    // The two clocks are read a moment apart, and every real time zone is
+    // a multiple of 15 minutes from UTC: round to that.
+    ((diff as f64 / 900.0).round() as i64) * 900
 }
 
 /// UTF-16, NUL-terminated copy of `s` for Win32 calls.

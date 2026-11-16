@@ -1,21 +1,23 @@
 /*
   GlassBar dock.
 
-  The window is full-width, 440px tall and transparent; the dock sits in the
-  bottom 72px (--strip). The "glass" is the desktop wallpaper, pre-blurred by
-  the Rust side and painted with background-attachment: fixed so that it
-  lines up with the real wallpaper behind the window.
+  The window is full-width, 560px tall and transparent; the dock sits in the
+  bottom 48px (--strip): 44px of dock on a 4px gap, nothing above it, so a
+  maximised window ends exactly at the dock's top edge.
+
+  The glass is painted by a WebGL canvas behind everything (glass.js). When
+  WebGL is missing, .glass::before paints the pre-blurred wallpaper instead,
+  with background-attachment: fixed so it lines up with the real desktop.
 
   Rule: never put transform or filter on a .glass element or its ancestors.
-  Either one makes the browser stop treating the background as fixed and the
-  glass would no longer line up with the desktop.
+  Either one breaks that fixed background.
 */
 
 :root {
-  --strip: 72px;      /* must match STRIP_H in src-tauri/src/dock.rs */
-  --gap: 8px;
-  --dock-h: 56px;
-  --radius: 18px;
+  --strip: 48px;      /* must match STRIP_H in src-tauri/src/dock.rs */
+  --gap: 4px;
+  --dock-h: 44px;
+  --radius: 14px;     /* must match DOCK_RADIUS in app.js */
 
   --wall: none;             /* blurred wallpaper, set from app.js */
   --wall-color: #1d2430;    /* desktop colour when there is no picture */
@@ -87,6 +89,14 @@ button {
 
 [hidden] { display: none !important; }
 
+#glass {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+}
+
 #stage {
   position: fixed;
   inset: 0;
@@ -137,15 +147,17 @@ button {
 }
 
 body[data-theme="midnight"] .glass::before { background-image: none; background-color: #0f1115; }
+/* The canvas draws the glass for the two glass themes. */
+body.gl:not([data-theme="midnight"]) .glass::before { display: none; }
 
 /* -------------------------------------------------------------- dock */
 
 #dock {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   height: var(--dock-h);
-  padding: 0 7px;
+  padding: 0 4px;
   flex: none;
   max-width: calc(100vw - 16px);
 }
@@ -155,7 +167,7 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
 
 .sep {
   width: 1px;
-  height: 26px;
+  height: 22px;
   flex: none;
   background: var(--sep);
 }
@@ -163,9 +175,9 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
 #dock.no-apps #apps, #dock.no-apps #apps + .sep { display: none; }
 
 .btn {
-  width: 40px;
-  height: 40px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   display: grid;
   place-items: center;
   flex: none;
@@ -181,10 +193,10 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
 
 .app {
   position: relative;
-  width: 46px;
-  height: 46px;
+  width: 38px;
+  height: 38px;
   margin: 0 1px;
-  border-radius: 13px;
+  border-radius: 10px;
   display: grid;
   place-items: center;
   flex: none;
@@ -201,10 +213,10 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
 
 @keyframes app-in {
   from { width: 0; margin: 0; opacity: 0; transform: scale(0.3); }
-  to   { width: 46px; margin: 0 1px; opacity: 1; transform: scale(1); }
+  to   { width: 38px; margin: 0 1px; opacity: 1; transform: scale(1); }
 }
 @keyframes app-out {
-  from { width: 46px; margin: 0 1px; opacity: 1; transform: scale(1); }
+  from { width: 38px; margin: 0 1px; opacity: 1; transform: scale(1); }
   to   { width: 0; margin: 0; opacity: 0; transform: scale(0.3); }
 }
 
@@ -212,8 +224,8 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
 .app.active { background: var(--active-bg); }
 
 .app img, .app .letter {
-  width: 30px;
-  height: 30px;
+  width: 27px;
+  height: 27px;
   grid-area: 1 / 1;
   transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.3, 1.3), opacity 0.2s;
   -webkit-user-drag: none;
@@ -223,9 +235,9 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
 .app .letter {
   display: grid;
   place-items: center;
-  border-radius: 9px;
+  border-radius: 8px;
   font-weight: 600;
-  font-size: 15px;
+  font-size: 14px;
   color: #fff;
   text-shadow: none;
 }
@@ -238,7 +250,7 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
 .app.launching img, .app.launching .letter { animation: bounce 0.55s ease-in-out 2; }
 @keyframes bounce {
   0%, 100% { transform: translateY(0); }
-  45% { transform: translateY(-7px); }
+  45% { transform: translateY(-5px); }
 }
 
 /* Running markers under the icon: one per window, up to three. */
@@ -246,7 +258,7 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 2px;
+  bottom: 1px;
   height: 3px;
   display: flex;
   justify-content: center;
@@ -268,7 +280,7 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
 
 .stats {
   display: grid;
-  gap: 4px;
+  gap: 3px;
   padding: 0 8px 0 6px;
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
@@ -293,6 +305,38 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
 }
 .bar b.high { background: #ff8a5c; }
 
+/* Claude Code token use on this PC */
+.claude {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 9px 0 8px;
+  border-radius: 10px;
+  transition: background-color 0.14s;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.claude:hover { background: var(--hover); }
+.claude:active { background: var(--active-bg); }
+.claude .spark { fill: #e8875c; flex: none; filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.25)); }
+.cl-rows { display: grid; gap: 2px; }
+.cl-rows .row { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
+.cl-rows .k { width: 34px; text-align: left; color: var(--fg-dim); font-weight: 600; letter-spacing: 0.02em; }
+.cl-rows .v { min-width: 34px; text-align: right; font-size: 11px; font-weight: 600; }
+.claude.limited .spark { fill: #ff6b5c; }
+.claude.limited #cl-session { color: #ff8f84; }
+
+/* "A new version is available" */
+.btn.update .disc { fill: var(--accent); }
+.btn.update .arrow { fill: none; stroke: #fff; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.btn.update svg { animation: nudge 2.6s ease-in-out infinite; }
+@keyframes nudge {
+  0%, 70%, 100% { transform: translateY(0); }
+  80% { transform: translateY(-3px); }
+  90% { transform: translateY(0); }
+}
+
 .batt {
   display: flex;
   align-items: center;
@@ -313,9 +357,9 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
   align-items: flex-end;
   justify-content: center;
   gap: 1px;
-  height: 40px;
+  height: 36px;
   padding: 0 9px;
-  border-radius: 12px;
+  border-radius: 10px;
   transition: background-color 0.14s;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -385,6 +429,24 @@ body[data-theme="midnight"] .glass::before { background-image: none; background-
 .mi.current .label { font-weight: 600; }
 .mi .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--track); }
 .mi.current .dot { background: var(--accent); }
+.mi .hint { flex: none; font-size: 11px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+.mi.accent { background: color-mix(in srgb, var(--accent) 26%, transparent); font-weight: 600; }
+.mi.accent:hover { background: color-mix(in srgb, var(--accent) 38%, transparent); }
+
+/* Label / value line in an info panel */
+.kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.kv .val { font-weight: 600; font-variant-numeric: tabular-nums; }
+.kv.warn { color: #ff8f84; font-weight: 600; }
+body[data-theme="frost"] .kv.warn { color: #c4291c; }
+.note { padding: 6px 10px 4px; font-size: 11px; line-height: 1.35; color: var(--fg-dim); white-space: normal; }
+
 .mi.danger { color: #ff8f84; }
 body[data-theme="frost"] .mi.danger { color: #c4291c; }
 

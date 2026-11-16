@@ -18,24 +18,41 @@
   const root = document.documentElement;
 
   let invoke, listen;
-  let settings = { theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true };
+  let settings = {
+    theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true,
+    show_claude: true, live_glass: true, reserve_space: true,
+  };
   let autostart = false;
   let apps = [];                 // latest list from the backend
   const cells = new Map();       // app id -> its <button> in the dock
   const iconCache = new Map();   // icon key -> Promise<data URL | null>
+  let claude = null;             // latest Claude usage from the backend
+  let version = '';              // this build's version
+  let updateVersion = null;      // newer version found, if any
+  let updateStatus = '';         // '', 'ok', 'new' or 'error' after a check
 
   // ------------------------------------------------------------ regions
   // The window is much bigger than the dock and fully transparent. Rust
   // clips it to the rectangles sent here, so only the dock, the tooltip
   // and the open menu are visible and clickable.
 
+  const DOCK_RADIUS = 14; // must match --radius in style.css
   let regionKey = '';
+  let backdropKey = '';
   function rectOf(el, pad, radius) {
     const r = el.getBoundingClientRect();
     return { x: r.left - pad, y: r.top - pad, w: r.width + pad * 2, h: r.height + pad * 2, r: radius + pad };
   }
   function syncRegions() {
-    const rects = [rectOf(dock, 10, 18)];
+    // The exact glass shapes, for the shader...
+    const shapes = [rectOf(dock, 0, DOCK_RADIUS)];
+    if (!tip.hidden) shapes.push(rectOf(tip, 0, 10));
+    if (!panel.hidden) shapes.push(rectOf(panel, 0, 14));
+    Glass.setShapes(shapes);
+    syncBackdropRect(shapes);
+
+    // ...and the same shapes with room for their shadows, for the window.
+    const rects = [rectOf(dock, 10, DOCK_RADIUS)];
     if (!tip.hidden) rects.push(rectOf(tip, 6, 10));
     if (!panel.hidden) rects.push(rectOf(panel, 10, 14));
     const key = rects.map((r) => [r.x, r.y, r.w, r.h].map(Math.round).join(',')).join('|');
@@ -43,11 +60,72 @@
     regionKey = key;
     invoke('set_regions', { rects });
   }
+
+  // Tells the backend which part of the window the live glass needs a
+  // picture of: the shapes plus a margin (the bent rim samples a little
+  // outside them). Snapped to a coarse grid so that it changes rarely
+  // while the dock animates.
+  function syncBackdropRect(shapes) {
+    if (!settings.live_glass) return;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity;
+    for (const s of shapes) {
+      x0 = Math.min(x0, s.x);
+      y0 = Math.min(y0, s.y);
+      x1 = Math.max(x1, s.x + s.w);
+    }
+    const margin = 40;
+    x0 = Math.max(0, Math.floor((x0 - margin) / 64) * 64);
+    x1 = Math.min(window.innerWidth, Math.ceil((x1 + margin) / 64) * 64);
+    y0 = Math.max(0, Math.floor((y0 - margin) / 32) * 32);
+    const rect = { x: x0, y: y0, w: x1 - x0, h: window.innerHeight - y0 };
+    const key = `${rect.x},${rect.y},${rect.w},${rect.h}`;
+    if (key === backdropKey) return;
+    backdropKey = key;
+    invoke('set_backdrop_rect', rect);
+  }
+
+  // Live pictures of the screen behind the dock. The backend announces
+  // each new one; we fetch it and hand it to the shader.
+  let liveSeq = 0;
+  let liveBusy = false;
+  let livePending = false;
+  function toBuffer(v) {
+    if (v instanceof ArrayBuffer) return v;
+    if (ArrayBuffer.isView(v)) return v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength);
+    if (Array.isArray(v)) return new Uint8Array(v).buffer;
+    return null;
+  }
+  async function pullFrame() {
+    if (liveBusy) {
+      livePending = true;
+      return;
+    }
+    liveBusy = true;
+    try {
+      do {
+        livePending = false;
+        const buf = toBuffer(await invoke('backdrop_frame', { after: liveSeq }));
+        if (!buf || buf.byteLength <= 24) continue;
+        const view = new DataView(buf);
+        const w = view.getUint16(4, true);
+        const h = view.getUint16(6, true);
+        if (buf.byteLength < 24 + w * h * 4) continue;
+        liveSeq = view.getUint32(0, true);
+        const rect = [8, 12, 16, 20].map((at) => view.getFloat32(at, true));
+        if (settings.live_glass) Glass.setLive(w, h, new Uint8Array(buf, 24, w * h * 4), rect);
+      } while (livePending);
+    } catch (e) {
+      invoke('log_js', { msg: `live glass frame failed: ${e}` });
+    } finally {
+      liveBusy = false;
+    }
+  }
   // Follow an animation frame by frame for a short while.
   function pulse(ms = 520) {
     const end = performance.now() + ms;
     const step = () => {
       syncRegions();
+      Glass.redraw();
       if (performance.now() < end) requestAnimationFrame(step);
     };
     step();
@@ -238,6 +316,7 @@
   // -------------------------------------------------------------- panel
 
   let panelApp = null;       // app the panel is showing, if any
+  let panelKind = null;      // 'app', 'settings' or 'claude'
   let panelActions = false;  // opened by right-click (with actions)
   let panelSig = '';
   let closeTimer = 0;
@@ -269,6 +348,7 @@
   function closePanel() {
     clearTimeout(closeTimer);
     panelApp = null;
+    panelKind = null;
     if (panel.hidden) return;
     panel.hidden = true;
     syncRegions();
@@ -289,6 +369,7 @@
   function openAppPanel(app, el, actions) {
     if (!el) return closePanel();
     panelApp = app;
+    panelKind = 'app';
     panelActions = actions;
     panelSig = JSON.stringify(app.windows.map((w) => [w.hwnd, w.title, w.active]));
     openPanel(el, (p) => {
@@ -343,11 +424,17 @@
   function openSettings(anchor) {
     settingsAnchor = anchor || settingsAnchor;
     panelApp = null;
+    panelKind = 'settings';
     const set = async (key, value) => {
       applySettings(await invoke('set_setting', { key, value }));
       openSettings();
     };
     openPanel(settingsAnchor, (p) => {
+      if (updateVersion) {
+        const up = item(`Yeni sürüm hazır: ${updateVersion}`, openReleases, 'accent');
+        up.appendChild(h('span', 'hint', 'indir'));
+        p.appendChild(up);
+      }
       p.appendChild(h('div', 'mh', 'Tema'));
       p.appendChild(seg([['glass', 'Cam'], ['frost', 'Buzlu'], ['midnight', 'Gece']],
         settings.theme, (v) => set('theme', v)));
@@ -357,10 +444,20 @@
       p.appendChild(h('div', 'msep'));
       p.appendChild(toggle('Sabitlenmiş uygulamalar', settings.show_pinned, (v) => set('show_pinned', v)));
       p.appendChild(toggle('CPU / RAM göstergesi', settings.show_stats, (v) => set('show_stats', v)));
+      p.appendChild(toggle('Claude kullanımı', settings.show_claude, (v) => set('show_claude', v)));
+      p.appendChild(toggle('Canlı cam', settings.live_glass, (v) => set('live_glass', v)));
+      p.appendChild(toggle('Pencerelere yer ayır', settings.reserve_space, (v) => set('reserve_space', v)));
       p.appendChild(toggle('Windows ile başlat', autostart, (v) => set('autostart', v)));
       p.appendChild(h('div', 'msep'));
       p.appendChild(item('Görev Yöneticisi', () => { closePanel(); invoke('shell_action', { name: 'taskmgr' }); }));
-      p.appendChild(item('Masaüstünü göster', () => { closePanel(); invoke('shell_action', { name: 'desktop' }); }));
+      const check = item('Güncellemeleri denetle', async () => {
+        updateStatus = '';
+        await checkUpdate();
+        if (panelKind === 'settings') openSettings();
+      });
+      const state = { ok: 'güncel', new: `yeni: ${updateVersion}`, error: 'denetlenemedi' }[updateStatus];
+      check.appendChild(h('span', 'hint', [version && `v${version}`, state].filter(Boolean).join(' · ')));
+      p.appendChild(check);
       p.appendChild(item('GlassBar\'ı kapat', () => invoke('quit'), 'danger'));
     });
   }
@@ -429,16 +526,174 @@
     if (!p) return;
     root.style.setProperty('--wall', p.image ? `url("${p.image}")` : 'none');
     if (p.color) root.style.setProperty('--wall-color', p.color);
+    Glass.setWallpaper(p.image, p.color);
   }
 
   function applySettings(payload) {
     if (!payload || !payload.settings) return;
     settings = payload.settings;
     autostart = !!payload.autostart;
+    if (payload.version) version = payload.version;
     document.body.dataset.theme = settings.theme;
+    Glass.setTheme(settings.theme);
+    if (settings.live_glass) {
+      syncBackdropRect([rectOf(dock, 0, DOCK_RADIUS)]);
+    } else {
+      // Back to the wallpaper picture; ask again from scratch when re-enabled.
+      Glass.clearLive();
+      backdropKey = '';
+    }
     $('stats').hidden = !settings.show_stats;
+    renderClaude();
     render();
   }
+
+  // ------------------------------------------------------ Claude usage
+  // Token counts come from Claude Code's own transcripts on this PC. The
+  // backend never touches the Claude sign-in, so there are no plan
+  // percentages here: only what was actually used on this machine.
+
+  function fmtTokens(n) {
+    if (n < 1000) return String(n);
+    if (n < 1e6) return `${(n / 1e3).toFixed(n < 1e4 ? 1 : 0)}K`;
+    if (n < 1e9) return `${(n / 1e6).toFixed(n < 1e7 ? 1 : 0)}M`;
+    return `${(n / 1e9).toFixed(1)}B`;
+  }
+  function fmtDuration(secs) {
+    const mins = Math.max(1, Math.round(secs / 60));
+    const hrs = Math.floor(mins / 60);
+    return hrs ? `${hrs} sa ${mins % 60} dk` : `${mins} dk`;
+  }
+  // "claude-opus-5-5-20261101" -> "Opus 5.5"
+  function modelName(id) {
+    const parts = String(id).replace(/^claude-/, '').replace(/-\d{8}$/, '').split('-');
+    const words = parts.filter((p) => /[a-z]/i.test(p));
+    const nums = parts.filter((p) => /^\d+$/.test(p));
+    const name = words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+    return [name, nums.join('.')].filter(Boolean).join(' ') || id;
+  }
+  const clockFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+  const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+  function fmtWhen(unixSecs) {
+    const d = new Date(unixSecs * 1000);
+    return (d - Date.now() < 20 * 3600 * 1000 ? clockFmt : dayFmt).format(d);
+  }
+
+  // Seconds left in the running session / until a hit limit lifts, or 0.
+  const sessionLeft = () => (claude ? Math.max(0, claude.session_ends_at - Date.now() / 1000) : 0);
+  const limitLeft = () => (claude ? Math.max(0, claude.limit_resets_at - Date.now() / 1000) : 0);
+
+  function renderClaude() {
+    const el = $('claude');
+    const show = !!(settings.show_claude && claude && claude.available);
+    if (el.hidden === show) {
+      el.hidden = !show;
+      pulse(200);
+    }
+    if (!show) {
+      if (panelKind === 'claude') closePanel();
+      return;
+    }
+    const limited = limitLeft() > 0;
+    el.classList.toggle('limited', limited);
+    $('cl-session').textContent = limited ? 'limit' : sessionLeft() > 0 ? fmtTokens(claude.session_tokens) : '–';
+    $('cl-week').textContent = fmtTokens(claude.week_tokens);
+    if (panelKind === 'claude') openClaudePanel();
+  }
+
+  function claudeTip() {
+    if (limitLeft() > 0) return `Claude limiti doldu · ${fmtWhen(claude.limit_resets_at)} açılır`;
+    if (sessionLeft() > 0) return `Claude oturumu ${fmtDuration(sessionLeft())} sonra yenilenir`;
+    return 'Claude kullanımı';
+  }
+
+  function openClaudePanel() {
+    if (!claude) return;
+    panelApp = null;
+    panelKind = 'claude';
+    const kv = (label, value, cls) => {
+      const row = h('div', `kv ${cls || ''}`);
+      row.appendChild(h('span', null, label));
+      row.appendChild(h('span', 'val', value));
+      return row;
+    };
+    openPanel($('claude'), (p) => {
+      p.appendChild(h('div', 'mh', 'Claude kullanımı'));
+      if (limitLeft() > 0) {
+        const kind = { five_hour: '5 saatlik limit doldu', seven_day: 'Haftalık limit doldu' }[claude.limit_type] || 'Limit doldu';
+        p.appendChild(kv(kind, `${fmtWhen(claude.limit_resets_at)} açılır`, 'warn'));
+      }
+      p.appendChild(kv('Oturum (5 saat)', sessionLeft() > 0
+        ? `${fmtTokens(claude.session_tokens)} · ${fmtDuration(sessionLeft())} kaldı`
+        : 'açık oturum yok'));
+      p.appendChild(kv('Bugün', fmtTokens(claude.today_tokens)));
+      p.appendChild(kv('Son 7 gün', fmtTokens(claude.week_tokens)));
+      if (claude.models.length) {
+        p.appendChild(h('div', 'msep'));
+        p.appendChild(h('div', 'mh', 'Modeller (7 gün)'));
+        for (const m of claude.models.slice(0, 4)) p.appendChild(kv(modelName(m.model), fmtTokens(m.tokens)));
+      }
+      p.appendChild(h('div', 'msep'));
+      p.appendChild(kv('Çıktı / girdi', `${fmtTokens(claude.week_output)} / ${fmtTokens(claude.week_input)}`));
+      p.appendChild(kv('Önbellek yazma / okuma', `${fmtTokens(claude.week_cache_write)} / ${fmtTokens(claude.week_cache_read)}`));
+      p.appendChild(h('div', 'note', 'Yalnızca bu bilgisayardaki Claude Code oturumları sayılır. Üstteki toplamlara önbellek okumaları dahil değildir.'));
+    });
+  }
+
+  $('claude').addEventListener('click', () => (panelKind === 'claude' ? closePanel() : openClaudePanel()));
+  $('claude').addEventListener('mouseenter', () => showTip($('claude'), claudeTip));
+  $('claude').addEventListener('mouseleave', hideTip);
+
+  // ------------------------------------------------------ update check
+  // The source repo is private, so the dock cannot ask GitHub about
+  // releases. It reads one small public file that holds the newest
+  // version number (see scripts/publish-version.sh).
+
+  const UPDATE_URL = 'https://gist.githubusercontent.com/memireren/791716722a29bef321b0ef58b7c94351/raw/glassbar-latest.json';
+
+  // True if version string `a` is higher than `b` ("0.10.0" > "0.9.3").
+  function isNewer(a, b) {
+    const ok = (v) => /^\d+(\.\d+)*$/.test(v);
+    if (!ok(a) || !ok(b)) return false;
+    const x = a.split('.').map(Number);
+    const y = b.split('.').map(Number);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+    }
+    return false;
+  }
+
+  function renderUpdate() {
+    const btn = $('update');
+    if (btn.hidden === !!updateVersion) {
+      btn.hidden = !updateVersion;
+      pulse(200);
+    }
+  }
+
+  async function checkUpdate() {
+    if (MOCK) return;
+    try {
+      const res = await fetch(`${UPDATE_URL}?t=${Date.now()}`, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const latest = String((await res.json()).version || '');
+      updateVersion = isNewer(latest, version) ? latest : null;
+      updateStatus = updateVersion ? 'new' : 'ok';
+    } catch (e) {
+      updateStatus = 'error';
+      invoke('log_js', { msg: `update check failed: ${e}` });
+    }
+    renderUpdate();
+  }
+
+  function openReleases() {
+    closePanel();
+    hideTip();
+    invoke('open_releases');
+  }
+  $('update').addEventListener('click', openReleases);
+  $('update').addEventListener('mouseenter', () => showTip($('update'), () => `Yeni sürüm var: ${updateVersion} · indirmek için tıkla`));
+  $('update').addEventListener('mouseleave', hideTip);
 
   // --------------------------------------------------------------- boot
 
@@ -449,6 +704,13 @@
     window.addEventListener('error', (e) => invoke('log_js', { msg: `${e.message} @ ${e.filename}:${e.lineno}` }));
     window.addEventListener('unhandledrejection', (e) => invoke('log_js', { msg: `rejection: ${e.reason}` }));
 
+    if (Glass.init($('glass'))) document.body.classList.add('gl');
+    // A soft highlight follows the pointer along the glass.
+    for (const el of [dock, panel]) {
+      el.addEventListener('mousemove', (e) => Glass.setMouse(e.clientX, e.clientY));
+      el.addEventListener('mouseleave', () => Glass.setMouse(null));
+    }
+
     tick();
     setInterval(tick, 1000);
 
@@ -456,6 +718,8 @@
     await listen('sys', (e) => applySys(e.payload));
     await listen('wallpaper', (e) => applyWall(e.payload));
     await listen('geometry', () => { regionKey = ''; pulse(800); });
+    await listen('claude', (e) => { claude = e.payload; renderClaude(); });
+    await listen('backdrop', pullFrame);
 
     // From here the backend hides the Windows taskbar and shows the dock.
     applySettings(await invoke('ready'));
@@ -464,6 +728,12 @@
     apps = await invoke('get_state');
     render();
     applyWall(await invoke('get_wallpaper'));
+    claude = (await invoke('get_claude')) || claude;
+    renderClaude();
+    setInterval(renderClaude, 30000); // keeps "time left" current
+
+    setTimeout(checkUpdate, 15000);
+    setInterval(checkUpdate, 4 * 3600 * 1000);
 
     new ResizeObserver(() => syncRegions()).observe(dock);
     setInterval(syncRegions, 1000); // safety net
@@ -478,8 +748,10 @@
 
     // A fake desktop: paint some soft shapes, show them sharp behind the
     // page and blurred inside the glass, like the real wallpaper pipeline.
+    let wallCanvas = null;
     const paintWall = () => {
       const c = document.createElement('canvas');
+      wallCanvas = c;
       c.width = 640;
       c.height = Math.max(8, Math.round(640 * window.innerHeight / window.innerWidth));
       const g = c.getContext('2d');
@@ -522,7 +794,17 @@
       { id: 'term', name: 'Terminal', pinned: false, icon: 'term', windows: [win('PowerShell')] },
       { id: 'music', name: 'Müzik', pinned: false, icon: 'music', windows: [win('Şimdi çalıyor')] },
     ];
+    const now = Math.floor(Date.now() / 1000);
+    const claudeStats = {
+      available: true, session_tokens: 831946, session_ends_at: now + 2 * 3600 + 14 * 60,
+      today_tokens: 1829294, week_tokens: 10558390,
+      week_input: 2113, week_output: 1561157, week_cache_write: 8990571, week_cache_read: 394159220,
+      models: [{ model: 'claude-opus-5-5', tokens: 7345613 }, { model: 'claude-fable-5-2', tokens: 2936842 }, { model: 'claude-haiku-5-5', tokens: 159465 }],
+      limit_type: '', limit_resets_at: 0,
+    };
     window.__mock = {
+      update: (v) => { updateVersion = v; updateStatus = v ? 'new' : 'ok'; renderUpdate(); },
+      limit: () => emit('claude', { ...claudeStats, limit_type: 'five_hour', limit_resets_at: now + 5400 }),
       add: () => { if (extra.length) { list = [...list, extra.shift()]; emit('state', list); } },
       remove: () => { const i = list.findIndex((a) => !a.pinned); if (i >= 0) { extra.push(list[i]); list = list.filter((_, j) => j !== i); emit('state', list); } },
     };
@@ -530,7 +812,8 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 72, win_h: 440, version: 'mock' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.2.0' };
+        case 'get_claude': return claudeStats;
         case 'get_state': return list;
         case 'get_icon': return icons[args.key] || null;
         case 'get_wallpaper': return { image: paintWall(), color: '#1d2430' };
@@ -548,6 +831,45 @@
       }
     };
     setTimeout(() => emit('sys', { cpu: 23, mem: 61, battery_present: true, battery: 82, charging: false }), 300);
+
+    // A fake window that slides back and forth behind the dock, and a fake
+    // "screen capture" of it, to exercise the live glass.
+    const fakeWin = document.createElement('div');
+    fakeWin.style.cssText = 'position:fixed;width:380px;height:280px;bottom:-70px;left:0;background:#f4f5f7;border-radius:10px;box-shadow:0 10px 40px rgba(0,0,0,.45)';
+    fakeWin.innerHTML = '<div style="height:34px;border-bottom:1px solid #d9dce2;font:13px Segoe UI,sans-serif;color:#333;padding:9px 12px">Belge - Not Defteri</div><div style="margin:14px 12px;height:8px;width:70%;background:#c9cdd6;border-radius:4px"></div><div style="margin:10px 12px;height:8px;width:52%;background:#2a6fdb;border-radius:4px"></div><div style="margin:10px 12px;height:8px;width:80%;background:#c9cdd6;border-radius:4px"></div><div style="margin:10px 12px;height:8px;width:38%;background:#e2603f;border-radius:4px"></div><div style="margin:10px 12px;height:8px;width:66%;background:#c9cdd6;border-radius:4px"></div><div style="margin:10px 12px;height:8px;width:58%;background:#3aa76d;border-radius:4px"></div>';
+    document.body.insertBefore(fakeWin, document.body.firstChild);
+    const shot = document.createElement('canvas');
+    const pen = shot.getContext('2d', { willReadFrequently: true });
+    const started = performance.now();
+    let moving = true;
+    let frozenAt = 0;
+    const liveTick = () => {
+      const W = window.innerWidth, H = window.innerHeight;
+      const t = moving ? performance.now() - started : frozenAt;
+      const x = (Math.sin(t / 2200) * 0.5 + 0.5) * (W - 380);
+      fakeWin.style.left = `${x}px`;
+      shot.width = Math.round(W / 2);
+      shot.height = Math.round(H / 2);
+      if (wallCanvas) pen.drawImage(wallCanvas, 0, 0, shot.width, shot.height);
+      // The same window, drawn into the fake capture at half size.
+      const top = (H - 210) / 2;
+      pen.fillStyle = '#f4f5f7';
+      pen.fillRect(x / 2, top, 190, 140);
+      const bars = [['#c9cdd6', 0.7], ['#2a6fdb', 0.52], ['#c9cdd6', 0.8], ['#e2603f', 0.38], ['#c9cdd6', 0.66], ['#3aa76d', 0.58]];
+      bars.forEach(([col, wide], i) => {
+        pen.fillStyle = col;
+        pen.fillRect(x / 2 + 6, top + 24 + i * 9, 178 * wide, 4);
+      });
+      const px = pen.getImageData(0, 0, shot.width, shot.height).data;
+      const bgra = new Uint8Array(px.length);
+      for (let i = 0; i < px.length; i += 4) {
+        bgra[i] = px[i + 2]; bgra[i + 1] = px[i + 1]; bgra[i + 2] = px[i]; bgra[i + 3] = 255;
+      }
+      if (settings.live_glass) Glass.setLive(shot.width, shot.height, bgra, [0, 0, W, H]);
+      setTimeout(liveTick, 33);
+    };
+    setTimeout(liveTick, 200);
+    window.__mock.freeze = (t) => { moving = false; frozenAt = t; };
     return { invoke, listen: async (name, fn) => { (handlers[name] = handlers[name] || []).push(fn); } };
   }
 
