@@ -6,7 +6,7 @@
 
   const TAURI = window.__TAURI__;
   // Opened in a plain browser there is no backend: keep values in memory.
-  const mock = { settings: { theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true, show_claude: true, live_glass: true, reserve_space: true, tray_style: 'list' }, autostart: true, version: '0.4.0' };
+  const mock = { settings: { theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true, show_claude: true, live_glass: true, reserve_space: true, tray_style: 'list' }, autostart: true, version: '0.4.1' };
   const invoke = TAURI ? TAURI.core.invoke : async (cmd, args = {}) => {
     if (cmd === 'set_setting') {
       if (args.key === 'autostart') mock.autostart = args.value;
@@ -22,6 +22,7 @@
   function show(payload) {
     if (!payload || !payload.settings) return;
     version = payload.version || version;
+    document.body.dataset.theme = payload.settings.theme;
     document.getElementById('version').textContent = version;
     const values = { ...payload.settings, autostart: !!payload.autostart };
     for (const el of document.querySelectorAll('.sw[data-key]')) {

@@ -957,7 +957,23 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
     // tell every window.
     let payload = settings_json(&s);
     let _ = s.app.emit("settings", &payload);
+    if key == "theme" {
+        if let Some(w) = s.app.get_webview_window("settings") {
+            let theme = s.settings.lock().unwrap().theme.clone();
+            let _ = w.set_theme(Some(window_theme(&theme)));
+        }
+    }
     payload
+}
+
+/// Windows tints a window's blurred backdrop dark or light to match the
+/// window's theme. "Buzlu" is the light glass; the others are dark.
+fn window_theme(theme: &str) -> tauri::Theme {
+    if theme == "frost" {
+        tauri::Theme::Light
+    } else {
+        tauri::Theme::Dark
+    }
 }
 
 #[tauri::command]
@@ -976,12 +992,25 @@ pub async fn open_settings(app: AppHandle) {
         let _ = w.set_focus();
         return;
     }
+    let theme = shared()
+        .map(|s| s.settings.lock().unwrap().theme.clone())
+        .unwrap_or_default();
+    // The window is transparent with Windows' own acrylic blur behind it,
+    // so it matches the dock's glass. The page (settings.html) adds the
+    // tint, or paints itself solid for the "Gece" theme.
     let built = tauri::WebviewWindowBuilder::new(
         &app,
         "settings",
         tauri::WebviewUrl::App("settings.html".into()),
     )
     .title("GlassBar Ayarları")
+    .transparent(true)
+    .effects(
+        tauri::window::EffectsBuilder::new()
+            .effect(tauri::window::Effect::Acrylic)
+            .build(),
+    )
+    .theme(Some(window_theme(&theme)))
     .inner_size(480.0, 780.0)
     .min_inner_size(420.0, 420.0)
     .maximizable(false)

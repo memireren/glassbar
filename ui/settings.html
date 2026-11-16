@@ -7,31 +7,41 @@
   <style>
     /* The settings window: an ordinary window, opened from the dock's
        right-click menu. Every control writes its setting immediately. */
-    :root {
-      color-scheme: light dark;
-      --bg: #f3f4f6;
-      --card: #ffffff;
-      --fg: #171a20;
-      --dim: #5f6672;
-      --line: #e3e5ea;
-      --accent: #0a78d4;
-      --track: #cfd3da;
-      --seg: #e9ebef;
+    /* Colours follow the dock's theme (data-theme on <body>). The window
+       itself is transparent with Windows' blur behind it, so "glass" and
+       "frost" only add a tint; "midnight" paints itself solid. */
+    body {
+      --bg: rgba(18, 22, 30, 0.42);
+      --card: rgba(255, 255, 255, 0.08);
+      --fg: #ffffff;
+      --dim: rgba(255, 255, 255, 0.68);
+      --line: rgba(255, 255, 255, 0.14);
+      --accent: #4cc2ff;
+      --on-accent: #0b1b26;
+      --track: rgba(255, 255, 255, 0.24);
+      --seg: rgba(0, 0, 0, 0.22);
     }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #1b1d22;
-        --card: #25282e;
-        --fg: #f2f3f5;
-        --dim: #a3a9b4;
-        --line: #353941;
-        --accent: #4cc2ff;
-        --track: #4a4f59;
-        --seg: #1b1d22;
-      }
+    body[data-theme="frost"] {
+      --bg: rgba(255, 255, 255, 0.5);
+      --card: rgba(255, 255, 255, 0.58);
+      --fg: #151a22;
+      --dim: rgba(21, 26, 34, 0.64);
+      --line: rgba(0, 0, 0, 0.1);
+      --accent: #0a78d4;
+      --on-accent: #ffffff;
+      --track: rgba(0, 0, 0, 0.2);
+      --seg: rgba(0, 0, 0, 0.07);
+    }
+    body[data-theme="midnight"] {
+      --bg: #0f1115;
+      --card: #1a1d23;
+      --line: #2a2e36;
+      --seg: #0f1115;
+      --track: #3a3f49;
     }
     * { box-sizing: border-box; }
-    html, body { margin: 0; }
+    html, body { margin: 0; min-height: 100%; background: transparent; }
+    html { height: 100%; }
     body {
       background: var(--bg);
       color: var(--fg);
@@ -58,8 +68,7 @@
 
     .seg { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--seg); border: 1px solid var(--line); flex: none; }
     .seg button { padding: 5px 11px; border-radius: 6px; font-size: 12.5px; white-space: nowrap; }
-    .seg button.sel { background: var(--accent); color: #fff; font-weight: 600; }
-    @media (prefers-color-scheme: dark) { .seg button.sel { color: #0b1b26; } }
+    .seg button.sel { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 
     .sw { width: 38px; height: 21px; border-radius: 11px; background: var(--track); position: relative; flex: none; transition: background-color 0.15s; }
     .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 15px; height: 15px; border-radius: 50%; background: #fff; transition: left 0.15s; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); }
@@ -68,12 +77,12 @@
 
     .btn { padding: 6px 13px; border-radius: 6px; border: 1px solid var(--line); background: var(--seg); flex: none; }
     .btn:hover { border-color: var(--accent); }
-    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-    @media (prefers-color-scheme: dark) { .btn.primary { color: #0b1b26; } }
-    .btn.danger { color: #d13438; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+    .btn.danger { color: #ff8f84; }
+    body[data-theme="frost"] .btn.danger { color: #c4291c; }
   </style>
 </head>
-<body>
+<body data-theme="glass">
   <h1>GlassBar Ayarları</h1>
 
   <h2>Görünüm</h2>
