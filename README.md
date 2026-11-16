@@ -66,9 +66,25 @@ Günlük dosyası: `%APPDATA%\com.glassbar.dock\glassbar.log`. Bir şey çalış
 - Yönetici olarak çalışan pencereleri küçültemeyebilir (yönetici izni olmadığı için).
 - Sabitlenmiş uygulamaların sırası Windows'takiyle birebir aynı olmayabilir.
 
-## Geliştirme
+## Katkıda bulunma
 
-Proje macOS'ta Windows için çapraz derlenir.
+Repoda yazma yetkisi olan herkes kodu değiştirebilir ve yeni sürüm çıkarabilir. Aşağıdaki bölümler bunun için gereken her şeyi anlatır.
+
+### Projeyi çalıştırma
+
+**Windows'ta (en kolayı, doğrudan deneyebilirsin):** [Rust](https://rustup.rs), Node.js ve "Desktop development with C++" seçeneğiyle Visual Studio Build Tools gerekir.
+
+```bash
+npm install
+```
+
+```bash
+npx tauri dev
+```
+
+`tauri dev` dock'u doğrudan çalıştırır ve dosya değiştikçe yeniden yükler. Çalışırken Windows görev çubuğunu gizler; kapatınca geri getirir. Bir şey ters giderse "Geri alma" bölümüne bak.
+
+**macOS'ta:** uygulama çalıştırılamaz, yalnızca Windows için çapraz derlenir.
 
 ```bash
 npm install
@@ -78,39 +94,65 @@ npm install
 npm run build:win
 ```
 
-Gerekenler: Rust (`x86_64-pc-windows-msvc` hedefi), `cargo-xwin`, Homebrew `llvm`, `lld`, `makensis`. Derlemeden önce `PATH` içine `~/.cargo/bin`, `/opt/homebrew/opt/llvm/bin` ve `/opt/homebrew/opt/lld/bin` eklenmeli.
+Gerekenler: Rust (`x86_64-pc-windows-msvc` hedefi), `cargo-xwin`, Homebrew `llvm`, `lld`, `makensis`. Derlemeden önce `PATH` içine `~/.cargo/bin`, `/opt/homebrew/opt/llvm/bin` ve `/opt/homebrew/opt/lld/bin` eklenmeli; ayrıca `LC_ALL=en_US.UTF-8` ayarlı olmalı (yoksa `makensis` çöker).
+
+**Yalnızca arayüz:** `ui/index.html` dosyasını yerel bir sunucudan açınca dock tarayıcıda sahte verilerle çalışır. Görünüm ve animasyon işleri için Windows gerekmez.
+
+```bash
+python3 -m http.server 4173 --directory ui
+```
+
+### Değişiklik gönderme
+
+- Küçük işler doğrudan `main` dalına gönderilebilir. Büyük ya da riskli değişiklikler için ayrı dal açıp pull request ile birleştirmek daha güvenlidir.
+- `main` dalına göndermek sürüm çıkarmaz. Sürüm yalnızca etiket gönderilince çıkar (aşağıda).
+- Görev çubuğunu geri getiren yollar (`glassbar.exe --restore`, `src-tauri/windows/hooks.nsh`, `taskbar_state.json`) bozulmamalı. Bunlara dokunan bir değişiklikten sonra kurulum, kaldırma ve çökme durumlarını elle dene.
 
 ### Yeni sürüm yayınlama
 
-Kurulum dosyasını GitHub, gerçek bir Windows makinesinde derler (`.github/workflows/release.yml`).
+Kurulum dosyasını GitHub, gerçek bir Windows makinesinde derler (`.github/workflows/release.yml`). Yaklaşık 10 dakika sürer.
 
 1. `src-tauri/Cargo.toml` içindeki `version` değerini artır (sürümün tek kaynağı burasıdır).
 2. Değişiklikleri commit'le ve `main` dalına gönder.
 3. Aynı sürümle etiket at ve gönder:
 
 ```bash
-git tag v0.2.0
+git tag v0.3.0
 ```
 
 ```bash
-git push origin v0.2.0
+git push origin v0.3.0
 ```
 
-Birkaç dakika sonra kurulum dosyası Releases sayfasında olur. Etiket ile `Cargo.toml` sürümü uyuşmazsa derleme durur.
+Derleme bitince kurulum dosyası [Releases](https://github.com/memireren/glassbar/releases) sayfasında olur. Etiket ile `Cargo.toml` sürümü uyuşmazsa derleme durur. İlerlemeyi [Actions](https://github.com/memireren/glassbar/actions) sekmesinden izleyebilirsin.
 
-4. Derleme bittikten sonra kurulu kopyalara haber ver:
+Sürüm yayınlamadan sadece derlemek için: Actions → Release → **Run workflow**. Dosyalar o çalıştırmanın altına eklenir.
+
+### Dock'taki "yeni sürüm" bildirimi nasıl çalışır
+
+```
+etiket gönderilir ──> GitHub derler ──> Releases'e kurulum dosyası konur
+                                              │
+                          publish-version.sh çalıştırılır
+                                              │
+                                  gist'teki sürüm numarası güncellenir
+                                              │
+        kurulu GlassBar gist'i okur ──> kendi sürümünden yeniyse mavi ok gösterir
+```
+
+- Repo gizli olduğu için uygulama GitHub'a "en son sürüm ne?" diye soramaz. Bunun yerine herkese açık ama liste dışı bir gist'teki tek dosyayı okur: `glassbar-latest.json`, içeriği yalnızca `{"version": "0.2.1"}`.
+- Kurulu uygulama bu dosyayı açılıştan 15 saniye sonra ve ardından 4 saatte bir okur (`ui/app.js` içinde `checkUpdate`). Dosyadaki sürüm kendi sürümünden büyükse dock'ta mavi ok belirir.
+- Oka tıklamak tarayıcıda Releases sayfasını açar. Repo gizli olduğu için indirmek isteyen kişinin GitHub'a giriş yapmış ve repoya erişimi olması gerekir. Uygulama kendini otomatik güncellemez.
+- Gist'i güncellemek 4. adımdır ve derleme bittikten sonra yapılmalıdır; önce yapılırsa kullanıcılara henüz var olmayan bir kurulum dosyası duyurulur:
 
 ```bash
 ./scripts/publish-version.sh
 ```
 
-Repo gizli olduğu için uygulama GitHub'a sürüm soramaz. Bunun yerine liste dışı bir gist'teki tek satırlık dosyayı okur; bu betik oraya `Cargo.toml` içindeki sürümü yazar. Dock'ta "yeni sürüm" oku bundan sonra belirir.
+- **Bu betiği şimdilik yalnızca `memireren` çalıştırabilir.** Gist onun hesabına aittir ve gist'lere ortak çalışan eklenemez. Başka biri sürüm çıkarırsa kurulum dosyası Releases'te olur, ama dock'taki bildirim `memireren` betiği çalıştırana kadar belirmez.
+- GitHub gist dosyalarını 5 dakikaya kadar önbellekte tutar, bildirim o kadar gecikebilir.
 
-Sürüm yayınlamadan sadece derlemek için: Actions → Release → **Run workflow**. Dosyalar o çalıştırmanın altına eklenir.
-
-### Arayüz önizlemesi
-
-Arayüzü tarayıcıda sahte verilerle görmek için `ui/index.html` dosyasını yerel bir sunucudan aç (`python3 -m http.server --directory ui`).
+### Dosyalar
 
 | Dosya | İçerik |
 | --- | --- |
