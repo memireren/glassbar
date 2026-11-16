@@ -20,7 +20,7 @@
   let invoke, listen;
   let settings = {
     theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true,
-    show_claude: true, live_glass: true, reserve_space: true,
+    show_claude: true, live_glass: true, reserve_space: true, tray_style: 'list',
   };
   let autostart = false;
   let apps = [];                 // latest list from the backend
@@ -428,6 +428,7 @@
     clearTimeout(closeTimer);
     const wasOpen = !panel.hidden;
     panel.textContent = '';
+    panel.className = 'glass pop';
     build(panel);
     panel.hidden = false;
     panel.style.animation = wasOpen ? 'none' : '';
@@ -493,60 +494,24 @@
     });
   }
 
-  function seg(options, current, onPick) {
-    const box = h('div', 'seg');
-    for (const [value, label] of options) {
-      const b = h('button', value === current ? 'sel' : '', label);
-      b.addEventListener('click', () => onPick(value));
-      box.appendChild(b);
-    }
-    return box;
-  }
-  function toggle(label, on, onChange) {
-    const b = item(label, () => onChange(!on), on ? 'on' : '');
-    b.appendChild(h('span', 'sw'));
-    return b;
-  }
-
-  // Right-click on the dock itself: settings.
-  let settingsAnchor = dock;
-  function openSettings(anchor) {
-    settingsAnchor = anchor || settingsAnchor;
+  // Right-click on the dock itself: a short menu, like the one on the
+  // Windows taskbar. The settings live in their own window.
+  let menuAnchor = dock;
+  function openDockMenu(anchor) {
+    menuAnchor = anchor || menuAnchor;
     panelApp = null;
-    panelKind = 'settings';
-    const set = async (key, value) => {
-      applySettings(await invoke('set_setting', { key, value }));
-      openSettings();
-    };
-    openPanel(settingsAnchor, (p) => {
+    panelKind = 'menu';
+    openPanel(menuAnchor, (p) => {
+      p.classList.add('narrow');
       if (updateVersion) {
-        const up = item(`Yeni sürüm hazır: ${updateVersion}`, openReleases, 'accent');
+        const up = item(`Yeni sürüm: ${updateVersion}`, openReleases, 'accent');
         up.appendChild(h('span', 'hint', 'indir'));
         p.appendChild(up);
       }
-      p.appendChild(h('div', 'mh', 'Tema'));
-      p.appendChild(seg([['glass', 'Cam'], ['frost', 'Buzlu'], ['midnight', 'Gece']],
-        settings.theme, (v) => set('theme', v)));
-      p.appendChild(h('div', 'mh', 'Windows görev çubuğu'));
-      p.appendChild(seg([['hide', 'Tamamen gizli'], ['autohide', 'Kenarda çıksın']],
-        settings.taskbar_mode, (v) => set('taskbar_mode', v)));
-      p.appendChild(h('div', 'msep'));
-      p.appendChild(toggle('Sabitlenmiş uygulamalar', settings.show_pinned, (v) => set('show_pinned', v)));
-      p.appendChild(toggle('CPU / RAM göstergesi', settings.show_stats, (v) => set('show_stats', v)));
-      p.appendChild(toggle('Claude kullanımı', settings.show_claude, (v) => set('show_claude', v)));
-      p.appendChild(toggle('Canlı cam', settings.live_glass, (v) => set('live_glass', v)));
-      p.appendChild(toggle('Pencerelere yer ayır', settings.reserve_space, (v) => set('reserve_space', v)));
-      p.appendChild(toggle('Windows ile başlat', autostart, (v) => set('autostart', v)));
-      p.appendChild(h('div', 'msep'));
       p.appendChild(item('Görev Yöneticisi', () => { closePanel(); invoke('shell_action', { name: 'taskmgr' }); }));
-      const check = item('Güncellemeleri denetle', async () => {
-        updateStatus = '';
-        await checkUpdate();
-        if (panelKind === 'settings') openSettings();
-      });
-      const state = { ok: 'güncel', new: `yeni: ${updateVersion}`, error: 'denetlenemedi' }[updateStatus];
-      check.appendChild(h('span', 'hint', [version && `v${version}`, state].filter(Boolean).join(' · ')));
-      p.appendChild(check);
+      p.appendChild(item('Masaüstünü göster', () => { closePanel(); invoke('shell_action', { name: 'desktop' }); }));
+      p.appendChild(h('div', 'msep'));
+      p.appendChild(item('GlassBar ayarları', () => { closePanel(); invoke('open_settings'); }));
       p.appendChild(item('GlassBar\'ı kapat', () => invoke('quit'), 'danger'));
     });
   }
@@ -559,7 +524,7 @@
   dock.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     anchor.style.left = `${e.clientX}px`;
-    openSettings(anchor);
+    openDockMenu(anchor);
   });
   dock.addEventListener('click', (e) => {
     if (e.target === dock || e.target.classList.contains('sec') || e.target.classList.contains('sep')) closePanel();
@@ -749,11 +714,25 @@
       invoke('log_js', { msg: `tray list failed: ${e}` });
     }
     if (panelKind !== 'tray') return; // closed or replaced while loading
+    const grid = settings.tray_style === 'grid' && list.length > 0;
     openPanel($('tray'), (p) => {
-      p.appendChild(h('div', 'mh', 'Arka planda çalışanlar'));
+      const title = 'Arka planda çalışanlar';
+      const head = h('div', 'mh', title);
+      p.appendChild(head);
       if (!list.length) p.appendChild(h('div', 'note', 'Şu an arka planda simgesi olan bir uygulama yok.'));
+      // Icons only, like the Windows tray: the name of the icon under the
+      // pointer is shown in the heading instead of next to each icon.
+      const box = grid ? h('div', 'tray-grid') : p;
+      if (grid) {
+        p.classList.add('narrow');
+        p.appendChild(box);
+      }
       for (const app of list) {
-        const row = h('button', 'mi');
+        const row = h('button', grid ? 'cell' : 'mi');
+        if (grid) {
+          row.addEventListener('mouseenter', () => { head.textContent = app.name; });
+          row.addEventListener('mouseleave', () => { head.textContent = title; });
+        }
         const ico = h('span', 'ico');
         const letter = h('span', 'letter', (app.name || '?').trim().charAt(0).toUpperCase());
         letter.style.background = letterStyle(app);
@@ -765,12 +744,13 @@
           img.onload = () => { img.hidden = false; letter.hidden = true; };
           img.src = app.icon;
         }
-        row.append(ico, h('span', 'label', app.name));
+        row.append(ico);
+        if (!grid) row.append(h('span', 'label', app.name));
         row.addEventListener('click', () => {
           closePanel();
           invoke('launch_tray', { id: app.id });
         });
-        p.appendChild(row);
+        box.appendChild(row);
       }
       p.appendChild(h('div', 'msep'));
       p.appendChild(item('Windows simge alanını göster', () => {
@@ -863,6 +843,7 @@
     await listen('geometry', () => { regionKey = ''; pulse(800); });
     await listen('claude', (e) => { claude = e.payload; renderClaude(); });
     await listen('backdrop', pullFrame);
+    await listen('settings', (e) => applySettings(e.payload));
 
     // From here the backend hides the Windows taskbar and shows the dock.
     applySettings(await invoke('ready'));
@@ -965,8 +946,9 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.3.0' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.4.0' };
         case 'get_claude': return claudeStats;
+        case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [
           { id: 'c:\\discord.exe', name: 'Discord', icon: iconFor('D', '#5865f2') },
           { id: 'c:\\steam.exe', name: 'Steam', icon: iconFor('S', '#1b2838') },
@@ -1028,6 +1010,7 @@
     };
     setTimeout(liveTick, 200);
     window.__mock.freeze = (t) => { moving = false; frozenAt = t; };
+    window.__mock.set = async (key, value) => applySettings(await invoke('set_setting', { key, value }));
     return { invoke, listen: async (name, fn) => { (handlers[name] = handlers[name] || []).push(fn); } };
   }
 

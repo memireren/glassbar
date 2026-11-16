@@ -403,6 +403,17 @@ body.gl:not([data-theme="midnight"]) .glass::before { display: none; }
   overflow: hidden auto;
 }
 #panel::-webkit-scrollbar { width: 0; }
+#panel.narrow { width: 212px; }
+
+/* Background apps as icons only, like the Windows tray */
+.tray-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; padding: 2px 2px 4px; }
+.tray-grid .cell { height: 36px; border-radius: 8px; display: grid; place-items: center; }
+.tray-grid .cell:hover { background: var(--hover); }
+.tray-grid .cell:active { background: var(--active-bg); }
+.tray-grid .ico { width: 20px; height: 20px; display: grid; place-items: center; }
+.tray-grid .ico > * { grid-area: 1 / 1; width: 20px; height: 20px; }
+.tray-grid .ico img { object-fit: contain; }
+.tray-grid .ico .letter { display: grid; place-items: center; border-radius: 6px; font-size: 11px; font-weight: 600; color: #fff; text-shadow: none; }
 
 .mh {
   padding: 6px 10px 5px;

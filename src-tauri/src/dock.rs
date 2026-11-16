@@ -937,6 +937,7 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
             ("show_claude", serde_json::Value::Bool(v)) => st.show_claude = *v,
             ("reserve_space", serde_json::Value::Bool(v)) => st.reserve_space = *v,
             ("live_glass", serde_json::Value::Bool(v)) => st.live_glass = *v,
+            ("tray_style", serde_json::Value::String(v)) => st.tray_style = v.clone(),
             ("autostart", serde_json::Value::Bool(v)) => settings::set_autostart(*v),
             _ => util::log(format!("set_setting: ignored {}={}", key, value)),
         }
@@ -952,7 +953,43 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
         });
         wake();
     }
-    settings_json(&s)
+    // Settings are changed from the settings window but shown by the dock:
+    // tell every window.
+    let payload = settings_json(&s);
+    let _ = s.app.emit("settings", &payload);
+    payload
+}
+
+#[tauri::command]
+pub fn get_settings() -> serde_json::Value {
+    shared().map(|s| settings_json(&s)).unwrap_or(serde_json::Value::Null)
+}
+
+/// Opens the settings window (an ordinary window, unlike the dock), or
+/// brings it forward if it is already open. Async because Windows cannot
+/// create a window from inside a synchronous command.
+#[tauri::command]
+pub async fn open_settings(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("settings") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let built = tauri::WebviewWindowBuilder::new(
+        &app,
+        "settings",
+        tauri::WebviewUrl::App("settings.html".into()),
+    )
+    .title("GlassBar Ayarları")
+    .inner_size(480.0, 780.0)
+    .min_inner_size(420.0, 420.0)
+    .maximizable(false)
+    .center()
+    .build();
+    if let Err(e) = built {
+        util::log(format!("settings window: {}", e));
+    }
 }
 
 #[tauri::command]

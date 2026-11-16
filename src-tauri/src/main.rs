@@ -71,6 +71,8 @@ fn main() {
             dock::launch,
             dock::shell_action,
             dock::set_setting,
+            dock::get_settings,
+            dock::open_settings,
             dock::quit,
             dock::log_js,
         ])

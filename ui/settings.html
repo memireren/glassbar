@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GlassBar Ayarları</title>
+  <style>
+    /* The settings window: an ordinary window, opened from the dock's
+       right-click menu. Every control writes its setting immediately. */
+    :root {
+      color-scheme: light dark;
+      --bg: #f3f4f6;
+      --card: #ffffff;
+      --fg: #171a20;
+      --dim: #5f6672;
+      --line: #e3e5ea;
+      --accent: #0a78d4;
+      --track: #cfd3da;
+      --seg: #e9ebef;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1b1d22;
+        --card: #25282e;
+        --fg: #f2f3f5;
+        --dim: #a3a9b4;
+        --line: #353941;
+        --accent: #4cc2ff;
+        --track: #4a4f59;
+        --seg: #1b1d22;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font: 13.5px/1.35 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+      padding: 18px 18px 22px;
+      user-select: none;
+      cursor: default;
+    }
+    h1 { margin: 0 0 14px; font-size: 20px; font-weight: 600; }
+    h2 { margin: 18px 2px 7px; font-size: 12px; font-weight: 600; color: var(--dim); }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-height: 50px;
+      padding: 9px 14px;
+      border-top: 1px solid var(--line);
+    }
+    .row:first-child { border-top: 0; }
+    .row .text { flex: 1; min-width: 0; }
+    .row .sub { margin-top: 2px; font-size: 12px; color: var(--dim); }
+    button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: default; }
+
+    .seg { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--seg); border: 1px solid var(--line); flex: none; }
+    .seg button { padding: 5px 11px; border-radius: 6px; font-size: 12.5px; white-space: nowrap; }
+    .seg button.sel { background: var(--accent); color: #fff; font-weight: 600; }
+    @media (prefers-color-scheme: dark) { .seg button.sel { color: #0b1b26; } }
+
+    .sw { width: 38px; height: 21px; border-radius: 11px; background: var(--track); position: relative; flex: none; transition: background-color 0.15s; }
+    .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 15px; height: 15px; border-radius: 50%; background: #fff; transition: left 0.15s; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); }
+    .sw.on { background: var(--accent); }
+    .sw.on::after { left: 20px; }
+
+    .btn { padding: 6px 13px; border-radius: 6px; border: 1px solid var(--line); background: var(--seg); flex: none; }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    @media (prefers-color-scheme: dark) { .btn.primary { color: #0b1b26; } }
+    .btn.danger { color: #d13438; }
+  </style>
+</head>
+<body>
+  <h1>GlassBar Ayarları</h1>
+
+  <h2>Görünüm</h2>
+  <div class="card">
+    <div class="row">
+      <div class="text">Tema<div class="sub">Cam ve Buzlu arkayı gösterir, Gece mat siyahtır.</div></div>
+      <div class="seg" data-key="theme">
+        <button data-value="glass">Cam</button><button data-value="frost">Buzlu</button><button data-value="midnight">Gece</button>
+      </div>
+    </div>
+    <div class="row">
+      <div class="text">Canlı cam<div class="sub">Dock arkasındaki pencereyi gösterir. Açıkken dock ekran görüntülerinde çıkmaz.</div></div>
+      <button class="sw" data-key="live_glass" aria-label="Canlı cam"></button>
+    </div>
+    <div class="row">
+      <div class="text">Arka plan uygulamaları<div class="sub">Yukarı ok düğmesinin açtığı listenin görünümü.</div></div>
+      <div class="seg" data-key="tray_style">
+        <button data-value="list">İsimli liste</button><button data-value="grid">Yalnızca simgeler</button>
+      </div>
+    </div>
+  </div>
+
+  <h2>Dock'ta gösterilenler</h2>
+  <div class="card">
+    <div class="row"><div class="text">Sabitlenmiş uygulamalar</div><button class="sw" data-key="show_pinned" aria-label="Sabitlenmiş uygulamalar"></button></div>
+    <div class="row"><div class="text">CPU / RAM göstergesi</div><button class="sw" data-key="show_stats" aria-label="CPU / RAM göstergesi"></button></div>
+    <div class="row"><div class="text">Claude kullanımı</div><button class="sw" data-key="show_claude" aria-label="Claude kullanımı"></button></div>
+  </div>
+
+  <h2>Windows</h2>
+  <div class="card">
+    <div class="row">
+      <div class="text">Windows görev çubuğu<div class="sub">Kenarda çıksın: fare ekranın altına gelince görünür.</div></div>
+      <div class="seg" data-key="taskbar_mode">
+        <button data-value="hide">Tamamen gizli</button><button data-value="autohide">Kenarda çıksın</button>
+      </div>
+    </div>
+    <div class="row">
+      <div class="text">Pencerelere yer ayır<div class="sub">Ekranı kaplayan pencere dock'un üst çizgisinde biter. Kapalıyken pencereler tüm ekranı kullanır.</div></div>
+      <button class="sw" data-key="reserve_space" aria-label="Pencerelere yer ayır"></button>
+    </div>
+    <div class="row">
+      <div class="text">Windows ile başlat<div class="sub">Oturum açınca GlassBar kendiliğinden çalışır.</div></div>
+      <button class="sw" data-key="autostart" aria-label="Windows ile başlat"></button>
+    </div>
+  </div>
+
+  <h2>Hakkında</h2>
+  <div class="card">
+    <div class="row">
+      <div class="text">GlassBar <span id="version"></span><div class="sub" id="update-state">Güncelleme denetlenmedi.</div></div>
+      <button class="btn" id="check">Denetle</button>
+      <button class="btn primary" id="download" hidden>İndir</button>
+    </div>
+    <div class="row">
+      <div class="text">GlassBar'ı kapat<div class="sub">Windows görev çubuğu eski haline döner.</div></div>
+      <button class="btn danger" id="quit">Kapat</button>
+    </div>
+  </div>
+
+  <script src="settings.js"></script>
+</body>
+</html>

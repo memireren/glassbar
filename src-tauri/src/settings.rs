@@ -33,6 +33,9 @@ pub struct Settings {
     /// default, but only applied a single time so that turning it off in
     /// the menu sticks.
     pub autostart_set: bool,
+    /// How the background-apps list looks: "list" (icon and name) or
+    /// "grid" (icons only, like the Windows tray).
+    pub tray_style: String,
 }
 
 impl Default for Settings {
@@ -46,6 +49,7 @@ impl Default for Settings {
             reserve_space: true,
             live_glass: true,
             autostart_set: false,
+            tray_style: "list".into(),
         }
     }
 }

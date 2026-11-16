@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Dock window permissions",
-  "windows": ["dock"],
+  "description": "Dock and settings window permissions",
+  "windows": ["dock", "settings"],
   "permissions": ["core:default"]
 }
