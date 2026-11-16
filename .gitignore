@@ -1,0 +1,9 @@
+# Dependencies and build output
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+
+# Built installers: publish these as GitHub Releases, not in git history
+dist/
+
+.DS_Store

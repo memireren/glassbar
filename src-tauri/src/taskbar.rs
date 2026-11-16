@@ -1,0 +1,147 @@
+//! Hiding the real Windows taskbar, and always being able to bring it back.
+//!
+//! Nothing here patches Windows. Two reversible things happen:
+//!   1. The taskbar's own "auto-hide" switch is turned on, so it stops
+//!      reserving the bottom of the screen.
+//!   2. In "hide" mode its window is hidden while the dock runs.
+//!
+//! Before the first change, the original auto-hide setting is written to
+//! `taskbar_state.json`. `restore()` puts it back and deletes the file. The
+//! file surviving a crash is what lets `glassbar.exe --restore`, the next
+//! launch, or the uninstaller undo everything.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+};
+
+use crate::util;
+
+const UNTOUCHED: u8 = 0;
+const AUTOHIDE: u8 = 1;
+const HIDDEN: u8 = 2;
+
+/// The mode the dock wants. `ensure()` makes Windows match it.
+static MODE: AtomicU8 = AtomicU8::new(UNTOUCHED);
+
+fn state_path() -> PathBuf {
+    util::data_dir().join("taskbar_state.json")
+}
+
+fn tray() -> Option<HWND> {
+    unsafe {
+        FindWindowW(w!("Shell_TrayWnd"), None)
+            .ok()
+            .filter(|h| !h.0.is_null())
+    }
+}
+
+fn appbar_data() -> APPBARDATA {
+    APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    }
+}
+
+fn autohide_on() -> bool {
+    let mut abd = appbar_data();
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+    (state as u32) & (ABS_AUTOHIDE as u32) != 0
+}
+
+fn set_autohide(taskbar: HWND, on: bool) {
+    let mut abd = appbar_data();
+    abd.hWnd = taskbar;
+    abd.lParam = LPARAM(if on {
+        ABS_AUTOHIDE as isize
+    } else {
+        ABS_ALWAYSONTOP as isize
+    });
+    unsafe {
+        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+}
+
+/// Chooses a taskbar mode: "autohide" (slides in at the screen edge) or
+/// anything else for fully hidden.
+pub fn apply(mode: &str) {
+    let m = if mode == "autohide" { AUTOHIDE } else { HIDDEN };
+    MODE.store(m, Ordering::SeqCst);
+    util::log(format!("taskbar: mode = {}", mode));
+    ensure();
+}
+
+/// Brings Windows in line with the chosen mode. Called again every few
+/// seconds because the taskbar may not exist yet right after sign-in, and
+/// is created anew whenever Explorer restarts.
+pub fn ensure() {
+    let m = MODE.load(Ordering::SeqCst);
+    if m == UNTOUCHED {
+        return;
+    }
+    let Some(h) = tray() else { return };
+
+    // Remember the user's own setting once. If the file already exists, a
+    // previous run did not exit cleanly and it still holds the true original.
+    if !state_path().exists() {
+        let was = autohide_on();
+        let _ = std::fs::write(state_path(), format!("{{\"autohide_was_on\":{}}}", was));
+        util::log(format!("taskbar: saved original state, autohide_was_on={}", was));
+    }
+    if !autohide_on() {
+        set_autohide(h, true);
+    }
+    unsafe {
+        let visible = IsWindowVisible(h).as_bool();
+        if m == HIDDEN && visible {
+            let _ = ShowWindow(h, SW_HIDE);
+        } else if m == AUTOHIDE && !visible {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+/// Windows re-shows the taskbar on its own now and then (opening Start, for
+/// example). Called on every window event to hide it again in "hide" mode.
+pub fn enforce() {
+    if MODE.load(Ordering::SeqCst) != HIDDEN {
+        return;
+    }
+    if let Some(h) = tray() {
+        unsafe {
+            if IsWindowVisible(h).as_bool() {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
+}
+
+/// Puts the taskbar back exactly as it was before GlassBar touched it.
+/// Safe to call any number of times, from any process.
+pub fn restore() {
+    MODE.store(UNTOUCHED, Ordering::SeqCst);
+    let taskbar = tray();
+    if let Some(h) = taskbar {
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+    }
+    match std::fs::read_to_string(state_path()) {
+        Ok(txt) => {
+            let was_on = txt.contains("\"autohide_was_on\":true");
+            if let Some(h) = taskbar {
+                set_autohide(h, was_on);
+            }
+            let _ = std::fs::remove_file(state_path());
+            util::log(format!("taskbar: restored, autohide back to {}", was_on));
+        }
+        Err(_) => util::log("taskbar: restore called, nothing saved to undo"),
+    }
+}

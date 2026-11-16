@@ -1,0 +1,724 @@
+//! The dock window itself: where it sits, which part of it is clickable,
+//! the background threads that feed it, and the commands the UI calls.
+//!
+//! The window spans the full width of the primary monitor and is taller
+//! than the dock so menus and tooltips have room above it. It is fully
+//! transparent, and a window region clips it to just the visible pieces, so
+//! clicks anywhere else go straight through to whatever is underneath.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
+    MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGN_OR,
+};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, SHAppBarMessage, SetWindowSubclass, ABE_BOTTOM, ABM_NEW, ABM_REMOVE,
+    ABM_SETPOS, APPBARDATA,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, IsIconic, IsWindow, RegisterWindowMessageW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+};
+
+use crate::settings::{self, Settings};
+use crate::sysinfo::Sampler;
+use crate::winlist::{AppEntry, Tracker};
+use crate::{icons, shell, taskbar, util, wallpaper, winlist};
+
+/// Height of the screen strip reserved for the dock, in logical pixels:
+/// 8 gap + 56 dock + 8 gap. Must match --strip in ui/style.css.
+pub const STRIP_H: f64 = 72.0;
+/// Height of the whole (mostly invisible) window, in logical pixels.
+pub const WIN_H: f64 = 440.0;
+const APPBAR_MSG: u32 = WM_APP + 77;
+/// Id of the "TaskbarCreated" message Explorer broadcasts when it (re)starts.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub struct Geometry {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    dpi: u32,
+}
+
+impl Geometry {
+    fn scale(&self) -> f64 {
+        if self.dpi == 0 {
+            1.0
+        } else {
+            self.dpi as f64 / 96.0
+        }
+    }
+    fn win_h(&self) -> i32 {
+        (WIN_H * self.scale()).round() as i32
+    }
+    fn strip_h(&self) -> i32 {
+        (STRIP_H * self.scale()).round() as i32
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct WallPayload {
+    /// Blurred wallpaper behind the dock window, or None for a plain colour.
+    image: Option<String>,
+    color: String,
+}
+
+/// A clickable/visible rectangle of the window, in CSS pixels.
+#[derive(Deserialize, Clone, Debug)]
+pub struct RectIn {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+}
+
+pub struct Shared {
+    app: AppHandle,
+    hwnd: isize,
+    own_pid: u32,
+    /// The UI has loaded and asked to be shown.
+    ready: AtomicBool,
+    cleaned: AtomicBool,
+    /// The dock's strip is registered with Windows as reserved space.
+    appbar_registered: AtomicBool,
+    /// Screen size or scaling may have changed: re-check the layout now.
+    geometry_dirty: AtomicBool,
+    hidden_for_fullscreen: AtomicBool,
+    /// Last app window known to have focus (0 = none).
+    last_active: AtomicIsize,
+    geometry: Mutex<Geometry>,
+    settings: Mutex<Settings>,
+    icons: Mutex<HashMap<String, Option<String>>>,
+    snapshot: Mutex<Vec<AppEntry>>,
+    launch: Mutex<HashMap<String, String>>,
+    wallpaper: Mutex<Option<WallPayload>>,
+    wake_tx: SyncSender<()>,
+}
+
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
+fn shared() -> Option<Arc<Shared>> {
+    SHARED.get().cloned()
+}
+
+/// Asks the watcher thread to refresh the window list now.
+fn wake() {
+    if let Some(s) = SHARED.get() {
+        let _ = s.wake_tx.try_send(());
+    }
+}
+
+// ------------------------------------------------------------- geometry
+
+fn primary_geometry() -> Geometry {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            rc = mi.rcMonitor;
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        Geometry {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+            dpi: dx,
+        }
+    }
+}
+
+fn appbar_data(hwnd: HWND) -> APPBARDATA {
+    APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        uCallbackMessage: APPBAR_MSG,
+        ..Default::default()
+    }
+}
+
+/// Places the window along the bottom of the primary monitor and, once the
+/// UI is up, reserves the dock's strip so maximised windows stop above it.
+fn layout(s: &Shared) {
+    let hwnd = HWND(s.hwnd as _);
+    let g = primary_geometry();
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            g.left,
+            g.bottom - g.win_h(),
+            g.right - g.left,
+            g.win_h(),
+            SWP_NOACTIVATE,
+        );
+        if s.ready.load(Ordering::SeqCst) && !s.cleaned.load(Ordering::SeqCst) {
+            let mut abd = appbar_data(hwnd);
+            if !s.appbar_registered.swap(true, Ordering::SeqCst) {
+                SHAppBarMessage(ABM_NEW, &mut abd);
+            }
+            abd.uEdge = ABE_BOTTOM;
+            abd.rc = RECT {
+                left: g.left,
+                top: g.bottom - g.strip_h(),
+                right: g.right,
+                bottom: g.bottom,
+            };
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+    }
+    let changed = {
+        let mut cur = s.geometry.lock().unwrap();
+        let changed = *cur != g;
+        *cur = g;
+        changed
+    };
+    if changed {
+        util::log(format!("layout: {:?}", g));
+    }
+}
+
+/// Clips the window to the given rounded rectangles. Everything outside
+/// them is neither drawn nor clickable.
+fn apply_regions(s: &Shared, rects: &[RectIn]) {
+    let hwnd = HWND(s.hwnd as _);
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+        let total = CreateRectRgn(0, 0, 0, 0);
+        let mut count = 0;
+        for r in rects {
+            if !(r.w > 0.0 && r.h > 0.0) {
+                continue;
+            }
+            let left = (r.x * scale).floor() as i32;
+            let top = (r.y * scale).floor() as i32;
+            let right = ((r.x + r.w) * scale).ceil() as i32;
+            let bottom = ((r.y + r.h) * scale).ceil() as i32;
+            let d = (r.r.max(0.0) * scale * 2.0).round() as i32;
+            let part = CreateRoundRectRgn(left, top, right + 1, bottom + 1, d, d);
+            CombineRgn(Some(total), Some(total), Some(part), RGN_OR);
+            let _ = DeleteObject(part.into());
+            count += 1;
+        }
+        if count == 0 {
+            // Never leave the tall invisible window fully clickable: fall
+            // back to just the reserved strip.
+            let g = *s.geometry.lock().unwrap();
+            let strip = CreateRectRgn(0, g.win_h() - g.strip_h(), g.right - g.left, g.win_h());
+            CombineRgn(Some(total), Some(total), Some(strip), RGN_OR);
+            let _ = DeleteObject(strip.into());
+        }
+        // The system owns `total` from here on.
+        SetWindowRgn(hwnd, Some(total), true);
+    }
+}
+
+// ------------------------------------------------------- window messages
+
+/// Extra handling for a few messages the dock window receives.
+unsafe extern "system" fn subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        // Clicking the dock must not steal focus from the active app.
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        // Windows is shutting down or the user is signing out: put the
+        // taskbar back so its auto-hide setting is not left changed.
+        WM_ENDSESSION if wparam.0 != 0 => cleanup(),
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            if let Some(s) = SHARED.get() {
+                s.geometry_dirty.store(true, Ordering::SeqCst);
+            }
+            wake();
+        }
+        // Explorer restarted: its new taskbar knows nothing about our
+        // reserved strip, so register it again.
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+            if let Some(s) = SHARED.get() {
+                util::log("explorer restarted: re-registering the dock strip");
+                s.appbar_registered.store(false, Ordering::SeqCst);
+                layout(s);
+                taskbar::ensure();
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// Called by Windows whenever some window appears, disappears, is renamed
+/// or gets focus. It only nudges the watcher thread.
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // Only events about a window itself (not its buttons, text, ...).
+    if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
+        return;
+    }
+    // Title changes fire for every control; keep top-level windows only.
+    if event == EVENT_OBJECT_NAMECHANGE && GetAncestor(hwnd, GA_ROOT) != hwnd {
+        return;
+    }
+    wake();
+}
+
+fn hook_thread() {
+    unsafe {
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE), // destroy, show, hide
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        for (min, max) in ranges {
+            let hook = SetWinEventHook(
+                min,
+                max,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            if hook.0.is_null() {
+                util::log(format!("hook: failed for events {:#x}-{:#x}", min, max));
+            }
+        }
+        // Event hooks are delivered through this thread's message loop.
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+// --------------------------------------------------------------- threads
+
+/// Keeps the app list current. Wakes on window events, and at least every
+/// 700 ms as a safety net.
+fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let own = HWND(s.hwnd as _);
+    let mut tracker = Tracker::new(s.own_pid);
+    let mut last_json = String::new();
+    let mut last_slow: Option<Instant> = None;
+
+    loop {
+        let _ = rx.recv_timeout(Duration::from_millis(700));
+        // Let a burst of events settle, then handle them as one.
+        std::thread::sleep(Duration::from_millis(35));
+        while rx.try_recv().is_ok() {}
+
+        if s.cleaned.load(Ordering::SeqCst) {
+            continue;
+        }
+        taskbar::enforce();
+
+        let dirty = s.geometry_dirty.swap(false, Ordering::SeqCst);
+        if dirty || last_slow.map(|t| t.elapsed() > Duration::from_secs(3)).unwrap_or(true) {
+            last_slow = Some(Instant::now());
+            tracker.refresh_pinned();
+            taskbar::ensure();
+            ensure_styles(own);
+            // Resolution or scaling changed: move the window to match.
+            if primary_geometry() != *s.geometry.lock().unwrap() {
+                let s2 = s.clone();
+                let _ = s.app.run_on_main_thread(move || layout(&s2));
+                let _ = s.app.emit("geometry", ());
+            }
+        }
+
+        if s.ready.load(Ordering::SeqCst) {
+            let fullscreen = winlist::fullscreen_on_primary(own);
+            if fullscreen != s.hidden_for_fullscreen.swap(fullscreen, Ordering::SeqCst) {
+                unsafe {
+                    if fullscreen {
+                        let _ = ShowWindow(own, SW_HIDE);
+                    } else {
+                        let _ = ShowWindow(own, SW_SHOWNOACTIVATE);
+                        let _ = SetWindowPos(
+                            own,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        }
+
+        let built = tracker.build(own, s.last_active.load(Ordering::SeqCst));
+        s.last_active.store(built.active, Ordering::SeqCst);
+        {
+            let mut cache = s.icons.lock().unwrap();
+            for (key, src) in &built.icon_sources {
+                if !cache.contains_key(key) {
+                    let icon = icons::png_data_url(src, 64);
+                    if icon.is_none() && !src.is_empty() {
+                        util::log(format!("icons: none for {}", src));
+                    }
+                    cache.insert(key.clone(), icon);
+                }
+            }
+        }
+        *s.launch.lock().unwrap() = built.launch;
+
+        let json = serde_json::to_string(&built.apps).unwrap_or_default();
+        if json != last_json {
+            last_json = json;
+            *s.snapshot.lock().unwrap() = built.apps.clone();
+            let _ = s.app.emit("state", &built.apps);
+        }
+    }
+}
+
+/// Keeps the dock out of Alt+Tab and unable to take focus, in case the
+/// window library rewrites the window's styles behind our back.
+fn ensure_styles(hwnd: HWND) {
+    let want = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & want != want {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | want);
+        }
+    }
+}
+
+/// Things that change slowly: system stats every 2 s, wallpaper every 4 s.
+fn slow_thread(s: Arc<Shared>) {
+    let mut sampler = Sampler::default();
+    let mut last_sig: Option<(String, u64, String, Geometry)> = None;
+    let mut fails = 0u32;
+    let mut tick = 0u64;
+
+    loop {
+        if s.ready.load(Ordering::SeqCst) && !s.cleaned.load(Ordering::SeqCst) {
+            let _ = s.app.emit("sys", sampler.sample());
+
+            if tick % 2 == 0 {
+                let geo = *s.geometry.lock().unwrap();
+                let (path, mtime, style) = wallpaper::signature();
+                let sig = (path.clone(), mtime, style.clone(), geo);
+                if last_sig.as_ref() != Some(&sig) {
+                    let image = wallpaper::render(
+                        &path,
+                        &style,
+                        (geo.right - geo.left).max(0) as u32,
+                        (geo.bottom - geo.top).max(0) as u32,
+                        geo.win_h().max(0) as u32,
+                    );
+                    // The file can be mid-write while Windows swaps
+                    // wallpapers; retry a few times before settling for
+                    // the plain colour.
+                    if image.is_some() || path.is_empty() || fails >= 2 {
+                        if image.is_none() && !path.is_empty() {
+                            util::log(format!("wallpaper: could not read {}", path));
+                        }
+                        let payload = WallPayload {
+                            image,
+                            color: wallpaper::desktop_color(),
+                        };
+                        *s.wallpaper.lock().unwrap() = Some(payload.clone());
+                        let _ = s.app.emit("wallpaper", payload);
+                        last_sig = Some(sig);
+                        fails = 0;
+                    } else {
+                        fails += 1;
+                    }
+                }
+            }
+            tick += 1;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+// ----------------------------------------------------------------- setup
+
+pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let window = app
+        .get_webview_window("dock")
+        .ok_or("dock window missing")?;
+    let hwnd = window.hwnd()?;
+    let (tx, rx) = sync_channel::<()>(1);
+
+    let s = Arc::new(Shared {
+        app: app.handle().clone(),
+        hwnd: hwnd.0 as isize,
+        own_pid: unsafe { GetCurrentProcessId() },
+        ready: AtomicBool::new(false),
+        cleaned: AtomicBool::new(false),
+        appbar_registered: AtomicBool::new(false),
+        geometry_dirty: AtomicBool::new(false),
+        hidden_for_fullscreen: AtomicBool::new(false),
+        last_active: AtomicIsize::new(0),
+        geometry: Mutex::new(Geometry::default()),
+        settings: Mutex::new(settings::load()),
+        icons: Mutex::new(HashMap::new()),
+        snapshot: Mutex::new(Vec::new()),
+        launch: Mutex::new(HashMap::new()),
+        wallpaper: Mutex::new(None),
+        wake_tx: tx,
+    });
+    let _ = SHARED.set(s.clone());
+
+    // Tool window: no Alt+Tab entry. No-activate: clicks do not take focus.
+    ensure_styles(hwnd);
+    unsafe {
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::SeqCst);
+        if !SetWindowSubclass(hwnd, Some(subclass_proc), 1, 0).as_bool() {
+            util::log("init: could not subclass the dock window");
+        }
+    }
+    layout(&s);
+    apply_regions(&s, &[]); // just the strip until the UI reports its shape
+    // Shown right away (it is transparent until the UI paints) so the web
+    // view is never left loading inside a hidden window.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+
+    // If the UI never loads there is nothing on screen to quit from, so do
+    // not linger as an invisible process.
+    let s0 = s.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(45));
+        if !s0.ready.load(Ordering::SeqCst) {
+            util::log("init: the UI did not load within 45 s, exiting");
+            cleanup();
+            s0.app.exit(1);
+        }
+    });
+
+    let s1 = s.clone();
+    std::thread::spawn(move || watcher_thread(s1, rx));
+    std::thread::spawn(hook_thread);
+    let s2 = s.clone();
+    std::thread::spawn(move || slow_thread(s2));
+
+    util::log(format!("init: dock window ready, hwnd={:#x}", s.hwnd));
+    Ok(())
+}
+
+/// Undoes everything the dock changed in Windows. Runs at most once.
+pub fn cleanup() {
+    match SHARED.get() {
+        Some(s) => {
+            if s.cleaned.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            if s.appbar_registered.swap(false, Ordering::SeqCst) {
+                let mut abd = appbar_data(HWND(s.hwnd as _));
+                unsafe {
+                    SHAppBarMessage(ABM_REMOVE, &mut abd);
+                }
+            }
+            taskbar::restore();
+        }
+        None => taskbar::restore(),
+    }
+}
+
+// -------------------------------------------------------------- commands
+
+fn settings_json(s: &Shared) -> serde_json::Value {
+    serde_json::json!({
+        "settings": *s.settings.lock().unwrap(),
+        "autostart": settings::autostart_enabled(),
+        "strip_h": STRIP_H,
+        "win_h": WIN_H,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// The UI calls this once it has loaded. Only now is the real taskbar
+/// hidden and the dock shown: if the UI never loads, Windows stays as is.
+#[tauri::command]
+pub fn ready(app: AppHandle) -> serde_json::Value {
+    let Some(s) = shared() else { return serde_json::Value::Null };
+    let first = !s.ready.swap(true, Ordering::SeqCst);
+    let mode = s.settings.lock().unwrap().taskbar_mode.clone();
+    let s2 = s.clone();
+    let _ = app.run_on_main_thread(move || {
+        let hwnd = HWND(s2.hwnd as _);
+        taskbar::apply(&mode);
+        layout(&s2); // also reserves the dock's strip now that `ready` is set
+        if !s2.hidden_for_fullscreen.load(Ordering::SeqCst) {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    });
+    util::log(format!("ready: ui loaded (first={})", first));
+    wake();
+    settings_json(&s)
+}
+
+#[tauri::command]
+pub fn set_regions(app: AppHandle, rects: Vec<RectIn>) {
+    let Some(s) = shared() else { return };
+    let _ = app.run_on_main_thread(move || apply_regions(&s, &rects));
+}
+
+#[tauri::command]
+pub fn get_state() -> Vec<AppEntry> {
+    shared()
+        .map(|s| s.snapshot.lock().unwrap().clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn get_icon(key: String) -> Option<String> {
+    shared().and_then(|s| s.icons.lock().unwrap().get(&key).cloned().flatten())
+}
+
+#[tauri::command]
+pub fn get_wallpaper() -> Option<WallPayload> {
+    shared().and_then(|s| s.wallpaper.lock().unwrap().clone())
+}
+
+/// A click on an app's window: focus it, or minimise it if it already has
+/// focus (the same toggle the Windows taskbar does).
+#[tauri::command]
+pub fn activate(hwnd: i64) {
+    let Some(s) = shared() else { return };
+    let h = util::to_hwnd(hwnd);
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            return;
+        }
+        let own = HWND(s.hwnd as _);
+        let fg = GetForegroundWindow();
+        let is_current = if fg == own {
+            s.last_active.load(Ordering::SeqCst) == hwnd as isize
+        } else if fg.0.is_null() {
+            false
+        } else {
+            fg == h || GetAncestor(fg, GA_ROOTOWNER) == h
+        };
+        if is_current && !IsIconic(h).as_bool() {
+            shell::minimize(h);
+            s.last_active.store(0, Ordering::SeqCst);
+        } else {
+            shell::bring_to_front(h);
+            s.last_active.store(hwnd as isize, Ordering::SeqCst);
+        }
+    }
+    wake();
+}
+
+#[tauri::command]
+pub fn close_window(hwnd: i64) {
+    let h = util::to_hwnd(hwnd);
+    unsafe {
+        if IsWindow(Some(h)).as_bool() {
+            shell::close(h);
+        }
+    }
+}
+
+/// Opens an app from the dock by its id. Only ids the dock itself listed
+/// can be launched, never an arbitrary path from the UI.
+#[tauri::command]
+pub fn launch(id: String) {
+    let Some(s) = shared() else { return };
+    let target = s.launch.lock().unwrap().get(&id).cloned();
+    match target {
+        Some(t) => shell::open(&t),
+        None => util::log(format!("launch: unknown app id {:?}", id)),
+    }
+}
+
+#[tauri::command]
+pub fn shell_action(name: String) {
+    shell::action(&name);
+}
+
+#[tauri::command]
+pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
+    let Some(s) = shared() else { return serde_json::Value::Null };
+    {
+        let mut st = s.settings.lock().unwrap();
+        match (key.as_str(), &value) {
+            ("theme", serde_json::Value::String(v)) => st.theme = v.clone(),
+            ("taskbar_mode", serde_json::Value::String(v)) => {
+                st.taskbar_mode = v.clone();
+                if s.ready.load(Ordering::SeqCst) {
+                    taskbar::apply(v);
+                }
+            }
+            ("show_pinned", serde_json::Value::Bool(v)) => st.show_pinned = *v,
+            ("show_stats", serde_json::Value::Bool(v)) => st.show_stats = *v,
+            ("autostart", serde_json::Value::Bool(v)) => settings::set_autostart(*v),
+            _ => util::log(format!("set_setting: ignored {}={}", key, value)),
+        }
+        settings::save(&st);
+    }
+    settings_json(&s)
+}
+
+#[tauri::command]
+pub fn quit(app: AppHandle) {
+    util::log("quit: requested from the dock menu");
+    cleanup();
+    app.exit(0);
+}
+
+/// Lets the UI write its own errors to the log file.
+#[tauri::command]
+pub fn log_js(msg: String) {
+    util::log(format!("ui: {}", msg));
+}

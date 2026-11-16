@@ -1,0 +1,460 @@
+/*
+  GlassBar dock.
+
+  The window is full-width, 440px tall and transparent; the dock sits in the
+  bottom 72px (--strip). The "glass" is the desktop wallpaper, pre-blurred by
+  the Rust side and painted with background-attachment: fixed so that it
+  lines up with the real wallpaper behind the window.
+
+  Rule: never put transform or filter on a .glass element or its ancestors.
+  Either one makes the browser stop treating the background as fixed and the
+  glass would no longer line up with the desktop.
+*/
+
+:root {
+  --strip: 72px;      /* must match STRIP_H in src-tauri/src/dock.rs */
+  --gap: 8px;
+  --dock-h: 56px;
+  --radius: 18px;
+
+  --wall: none;             /* blurred wallpaper, set from app.js */
+  --wall-color: #1d2430;    /* desktop colour when there is no picture */
+  --accent: #4cc2ff;
+
+  --fg: #ffffff;
+  --fg-dim: rgba(255, 255, 255, 0.68);
+  --text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --tint: linear-gradient(180deg, rgba(255, 255, 255, 0.17) 0%, rgba(255, 255, 255, 0.05) 42%, rgba(8, 12, 20, 0.16) 100%), rgba(16, 20, 28, 0.34);
+  --edge: rgba(255, 255, 255, 0.16);
+  --hi: rgba(255, 255, 255, 0.42);
+  --lo: rgba(0, 0, 0, 0.22);
+  --hover: rgba(255, 255, 255, 0.14);
+  --active-bg: rgba(255, 255, 255, 0.2);
+  --sep: rgba(255, 255, 255, 0.18);
+  --track: rgba(255, 255, 255, 0.2);
+  --shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
+}
+
+body[data-theme="frost"] {
+  --fg: #151a22;
+  --fg-dim: rgba(21, 26, 34, 0.62);
+  --text-shadow: none;
+  --tint: linear-gradient(180deg, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.56) 100%);
+  --edge: rgba(255, 255, 255, 0.5);
+  --hi: rgba(255, 255, 255, 0.95);
+  --lo: rgba(0, 0, 0, 0.08);
+  --hover: rgba(0, 0, 0, 0.07);
+  --active-bg: rgba(0, 0, 0, 0.11);
+  --sep: rgba(0, 0, 0, 0.14);
+  --track: rgba(0, 0, 0, 0.14);
+  --accent: #0a78d4;
+  --shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+}
+
+body[data-theme="midnight"] {
+  --tint: linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0)), #0f1115;
+  --edge: rgba(255, 255, 255, 0.09);
+  --hi: rgba(255, 255, 255, 0.14);
+  --hover: rgba(255, 255, 255, 0.1);
+  --active-bg: rgba(255, 255, 255, 0.15);
+  --text-shadow: none;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: var(--fg);
+  font: 13px/1.25 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  cursor: default;
+  outline: none;
+}
+
+[hidden] { display: none !important; }
+
+#stage {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  padding-bottom: var(--gap);
+}
+
+/* ------------------------------------------------------------- glass */
+
+.glass {
+  position: relative;
+  isolation: isolate;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  text-shadow: var(--text-shadow);
+}
+
+/* The blurred wallpaper, pinned to the window so it matches the desktop. */
+.glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  border-radius: inherit;
+  background-color: var(--wall-color);
+  background-image: var(--wall);
+  background-attachment: fixed;
+  background-repeat: no-repeat;
+  background-position: 0 0;
+  background-size: 100vw 100vh;
+}
+
+/* Tint, plus the bright top edge and dark bottom edge that sell the glass. */
+.glass::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--tint);
+  box-shadow:
+    inset 0 0 0 1px var(--edge),
+    inset 0 1px 0 0 var(--hi),
+    inset 0 -1px 0 0 var(--lo);
+  pointer-events: none;
+}
+
+body[data-theme="midnight"] .glass::before { background-image: none; background-color: #0f1115; }
+
+/* -------------------------------------------------------------- dock */
+
+#dock {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--dock-h);
+  padding: 0 7px;
+  flex: none;
+  max-width: calc(100vw - 16px);
+}
+
+.sec { display: flex; align-items: center; flex: none; }
+#apps { min-width: 0; flex: 0 1 auto; overflow: hidden; height: 100%; }
+
+.sep {
+  width: 1px;
+  height: 26px;
+  flex: none;
+  background: var(--sep);
+}
+/* No divider next to an empty app list. */
+#dock.no-apps #apps, #dock.no-apps #apps + .sep { display: none; }
+
+.btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  transition: background-color 0.14s;
+}
+.btn:hover, .clock:hover { background: var(--hover); }
+.btn:active, .clock:active { background: var(--active-bg); }
+.btn svg { fill: currentColor; filter: drop-shadow(var(--text-shadow)); transition: transform 0.14s; }
+.btn svg.line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.btn:active svg { transform: scale(0.88); }
+
+/* -------------------------------------------------------------- apps */
+
+.app {
+  position: relative;
+  width: 46px;
+  height: 46px;
+  margin: 0 1px;
+  border-radius: 13px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  transition: background-color 0.14s;
+  animation: app-in 0.3s cubic-bezier(0.2, 0.9, 0.3, 1.15) both;
+}
+/* Apps already open when the dock starts should not all pop in at once. */
+#apps.instant .app, .app.settled { animation: none; }
+
+.app.leaving {
+  animation: app-out 0.22s ease-in forwards;
+  pointer-events: none;
+}
+
+@keyframes app-in {
+  from { width: 0; margin: 0; opacity: 0; transform: scale(0.3); }
+  to   { width: 46px; margin: 0 1px; opacity: 1; transform: scale(1); }
+}
+@keyframes app-out {
+  from { width: 46px; margin: 0 1px; opacity: 1; transform: scale(1); }
+  to   { width: 0; margin: 0; opacity: 0; transform: scale(0.3); }
+}
+
+.app:hover { background: var(--hover); }
+.app.active { background: var(--active-bg); }
+
+.app img, .app .letter {
+  width: 30px;
+  height: 30px;
+  grid-area: 1 / 1;
+  transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.3, 1.3), opacity 0.2s;
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+.app img { object-fit: contain; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.28)); }
+.app .letter {
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  font-weight: 600;
+  font-size: 15px;
+  color: #fff;
+  text-shadow: none;
+}
+.app:hover img, .app:hover .letter { transform: translateY(-1px) scale(1.1); }
+.app:active img, .app:active .letter { transform: scale(0.9); }
+/* All of an app's windows are minimised. */
+.app.all-min img, .app.all-min .letter { opacity: 0.78; }
+
+/* Just clicked, still starting up. */
+.app.launching img, .app.launching .letter { animation: bounce 0.55s ease-in-out 2; }
+@keyframes bounce {
+  0%, 100% { transform: translateY(0); }
+  45% { transform: translateY(-7px); }
+}
+
+/* Running markers under the icon: one per window, up to three. */
+.inds {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 2px;
+  height: 3px;
+  display: flex;
+  justify-content: center;
+  gap: 2px;
+  pointer-events: none;
+}
+.inds i {
+  width: 4px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--fg-dim);
+  transition: width 0.18s, background-color 0.18s;
+}
+.app.active .inds i:first-child { width: 14px; background: var(--accent); }
+
+/* ----------------------------------------------------------- widgets */
+
+#widgets { gap: 2px; }
+
+.stats {
+  display: grid;
+  gap: 4px;
+  padding: 0 8px 0 6px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.stats .row { display: flex; align-items: center; gap: 6px; }
+.stats .k { width: 24px; color: var(--fg-dim); font-weight: 600; letter-spacing: 0.02em; }
+.stats .v { width: 27px; text-align: right; }
+.bar {
+  width: 34px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--track);
+  overflow: hidden;
+}
+.bar b {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.6s ease, background-color 0.4s;
+}
+.bar b.high { background: #ff8a5c; }
+
+.batt {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.batt .shell { fill: none; stroke: currentColor; stroke-width: 1.2; opacity: 0.75; }
+.batt .cap { fill: currentColor; opacity: 0.75; }
+#batt-fill { fill: currentColor; }
+.batt.low #batt-fill { fill: #ff6b5c; }
+.batt.charging #batt-fill { fill: #5ddc86; }
+
+.clock {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 1px;
+  height: 40px;
+  padding: 0 9px;
+  border-radius: 12px;
+  transition: background-color 0.14s;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+#time { font-size: 13px; font-weight: 600; }
+#date { font-size: 10.5px; color: var(--fg-dim); }
+
+/* ------------------------------------------------- tooltip and panel */
+
+.pop {
+  position: fixed;
+  bottom: calc(var(--strip) + 2px);
+  left: 0;
+  animation: pop-in 0.14s ease-out both;
+}
+/* Moves with `bottom`, not transform: see the rule at the top. */
+@keyframes pop-in {
+  from { opacity: 0; bottom: calc(var(--strip) - 4px); }
+  to   { opacity: 1; bottom: calc(var(--strip) + 2px); }
+}
+
+#tip {
+  --radius: 10px;
+  padding: 6px 11px;
+  font-size: 12px;
+  max-width: 320px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+#panel {
+  --radius: 14px;
+  width: 272px;
+  max-height: calc(100vh - var(--strip) - 14px);
+  padding: 6px;
+  overflow: hidden auto;
+}
+#panel::-webkit-scrollbar { width: 0; }
+
+.mh {
+  padding: 6px 10px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.msep { height: 1px; margin: 4px 8px; background: var(--sep); }
+
+.mi {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  text-align: left;
+  white-space: nowrap;
+}
+.mi:hover { background: var(--hover); }
+.mi:active { background: var(--active-bg); }
+.mi .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.mi.current .label { font-weight: 600; }
+.mi .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--track); }
+.mi.current .dot { background: var(--accent); }
+.mi.danger { color: #ff8f84; }
+body[data-theme="frost"] .mi.danger { color: #c4291c; }
+
+/* Small "x" on a window row */
+.mi .x {
+  width: 22px;
+  height: 22px;
+  margin-right: -5px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  opacity: 0;
+  font-size: 15px;
+  line-height: 1;
+}
+.mi:hover .x { opacity: 0.75; }
+.mi .x:hover { opacity: 1; background: rgba(232, 60, 48, 0.85); color: #fff; }
+
+/* On/off switch */
+.mi .sw {
+  width: 30px;
+  height: 17px;
+  border-radius: 9px;
+  flex: none;
+  background: var(--track);
+  position: relative;
+  transition: background-color 0.16s;
+}
+.mi .sw::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: left 0.16s;
+}
+.mi.on .sw { background: var(--accent); }
+.mi.on .sw::after { left: 15px; }
+
+/* Segmented choice (theme, taskbar mode) */
+.seg {
+  display: flex;
+  gap: 2px;
+  margin: 0 6px 4px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--track);
+}
+.seg button {
+  flex: 1;
+  height: 26px;
+  border-radius: 7px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.seg button:hover { background: var(--hover); }
+.seg button.sel {
+  background: var(--active-bg);
+  box-shadow: inset 0 0 0 1px var(--edge);
+  font-weight: 600;
+}
+
+/* --------------------------------------- browser preview (not in app) */
+
+body.mock {
+  background-size: 100vw 100vh;
+  background-repeat: no-repeat;
+}
