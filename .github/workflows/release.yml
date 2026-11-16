@@ -1,0 +1,80 @@
+# Builds the Windows installer on a real Windows machine.
+#
+#   - Push a tag like v0.2.0  -> builds and publishes a GitHub Release
+#   - Run it by hand (Actions tab -> Release -> Run workflow) -> builds only,
+#     the files are attached to the run as an artifact
+#
+# The version comes from src-tauri/Cargo.toml and must match the tag.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Check the tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' src-tauri/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+
+      - run: npm ci
+
+      - name: Build the installer
+        run: npx tauri build
+
+      - name: Collect the files
+        shell: bash
+        run: |
+          mkdir out
+          cp src-tauri/target/release/bundle/nsis/*-setup.exe out/
+          cp src-tauri/target/release/glassbar.exe out/GlassBar-portable.exe
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlassBar-windows
+          path: out/
+          retention-days: 14
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" out/* --title "GlassBar $GITHUB_REF_NAME" --generate-notes
+          fi

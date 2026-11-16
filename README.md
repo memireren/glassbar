@@ -15,11 +15,13 @@ Windows 11 için cam görünümlü, kendi yazdığımız görev çubuğu (dock).
 
 ## Kurulum (Windows)
 
-1. `dist/GlassBar_0.1.0_x64-setup.exe` dosyasını Windows makineye kopyala ve çalıştır.
+1. Windows makinede [Releases](https://github.com/memireren/glassbar/releases) sayfasını aç (GitHub'a giriş yapmış olman gerekir, repo gizli) ve en son sürümdeki `GlassBar_x.y.z_x64-setup.exe` dosyasını indirip çalıştır.
 2. İmzasız olduğu için SmartScreen uyarı verir: **Ek bilgi → Yine de çalıştır**.
 3. Kurulum yalnızca senin kullanıcına yapılır (`%LOCALAPPDATA%\GlassBar`).
 
-Kurmadan denemek için `dist/glassbar.exe` tek başına da çalışır.
+Kurmadan denemek için aynı sayfadaki `GlassBar-portable.exe` tek başına da çalışır.
+
+Yeni sürüm kurarken eskisini kaldırmana gerek yok: kurulum dosyası çalışan dock'u kapatır, görev çubuğunu geri getirir ve üzerine kurar.
 
 ## Geri alma
 
@@ -63,6 +65,28 @@ npm run build:win
 ```
 
 Gerekenler: Rust (`x86_64-pc-windows-msvc` hedefi), `cargo-xwin`, Homebrew `llvm`, `lld`, `makensis`. Derlemeden önce `PATH` içine `~/.cargo/bin`, `/opt/homebrew/opt/llvm/bin` ve `/opt/homebrew/opt/lld/bin` eklenmeli.
+
+### Yeni sürüm yayınlama
+
+Kurulum dosyasını GitHub, gerçek bir Windows makinesinde derler (`.github/workflows/release.yml`).
+
+1. `src-tauri/Cargo.toml` içindeki `version` değerini artır (sürümün tek kaynağı burasıdır).
+2. Değişiklikleri commit'le ve `main` dalına gönder.
+3. Aynı sürümle etiket at ve gönder:
+
+```bash
+git tag v0.2.0
+```
+
+```bash
+git push origin v0.2.0
+```
+
+Birkaç dakika sonra kurulum dosyası Releases sayfasında olur. Etiket ile `Cargo.toml` sürümü uyuşmazsa derleme durur.
+
+Sürüm yayınlamadan sadece derlemek için: Actions → Release → **Run workflow**. Dosyalar o çalıştırmanın altına eklenir.
+
+### Arayüz önizlemesi
 
 Arayüzü tarayıcıda sahte verilerle görmek için `ui/index.html` dosyasını yerel bir sunucudan aç (`python3 -m http.server --directory ui`).
 
