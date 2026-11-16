@@ -9,6 +9,7 @@ Windows 11 için cam görünümlü, kendi yazdığımız görev çubuğu (dock).
 - Sol tık: pencereye geç, zaten öndeyse küçült. Birden fazla pencere varsa liste açar.
 - Orta tık veya Shift + tık: uygulamadan yeni pencere açar.
 - Sağ tık (ikon): pencere listesi, yeni pencere, kapat.
+- Uygulamalar dock'a sığmayınca son ikonun sağında "…" düğmesi belirir; sığmayanlar yukarı açılan listede durur.
 - Sağ tık (dock'un boş yeri): tema, görev çubuğu modu, Windows ile başlat, kapat.
 - Sağ tarafta Claude kullanımı, CPU / RAM, pil, hızlı ayarlar, bildirim merkezi ve saat var.
 - **Canlı cam:** dock, arkasındaki pencereyi ya da duvar kağıdını camın içinden gösterir; kenarlarda görüntüyü mercek gibi büker.

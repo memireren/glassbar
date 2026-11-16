@@ -157,6 +157,18 @@
     return `${app.name} · ${n} pencere`;
   }
 
+  // What a click on an app does, wherever the app is shown: open it if
+  // it is not running, switch to its window, or list its windows.
+  function appClick(app, el, e) {
+    hideTip();
+    if (e.shiftKey || app.windows.length === 0) return launchApp(app, el);
+    if (app.windows.length === 1) {
+      closePanel();
+      return invoke('activate', { hwnd: app.windows[0].hwnd });
+    }
+    openAppPanel(app, el, false);
+  }
+
   function createCell(app) {
     const el = document.createElement('button');
     el.className = 'app';
@@ -165,16 +177,7 @@
       if (e.animationName === 'app-in') el.classList.add('settled');
     });
 
-    el.addEventListener('click', (e) => {
-      const a = el._app;
-      hideTip();
-      if (e.shiftKey || a.windows.length === 0) return launchApp(a, el);
-      if (a.windows.length === 1) {
-        closePanel();
-        return invoke('activate', { hwnd: a.windows[0].hwnd });
-      }
-      openAppPanel(a, el, false);
-    });
+    el.addEventListener('click', (e) => appClick(el._app, el, e));
     // Middle click opens another window of the app, as on the taskbar.
     el.addEventListener('auxclick', (e) => {
       if (e.button === 1) launchApp(el._app, el);
@@ -219,13 +222,72 @@
     while (inds.children.length > want) inds.lastChild.remove();
   }
 
+  // ------------------------------------------------ apps that do not fit
+  // When there are more apps than the dock has room for, the last ones
+  // move into a list behind a "…" button at the end of the row.
+
+  const CELL = 40; // one app icon: 38px plus a 1px margin each side (style.css)
+  let overflow = []; // apps currently behind the "…" button
+
+  const moreBtn = document.createElement('button');
+  moreBtn.className = 'app more settled';
+  moreBtn.hidden = true;
+  moreBtn.innerHTML = '<svg viewBox="0 0 20 20" width="20" height="20"><circle cx="4.4" cy="10" r="1.7"/><circle cx="10" cy="10" r="1.7"/><circle cx="15.6" cy="10" r="1.7"/></svg><span class="inds"></span>';
+  moreBtn.addEventListener('click', () => (panelKind === 'overflow' ? closePanel() : openOverflowPanel()));
+  moreBtn.addEventListener('mouseenter', () => showTip(moreBtn, () => `${overflow.length} uygulama daha`));
+  moreBtn.addEventListener('mouseleave', hideTip);
+
+  // How many app icons fit next to everything else in the dock.
+  function appCapacity() {
+    const others = dock.getBoundingClientRect().width - appsEl.getBoundingClientRect().width;
+    return Math.max(0, Math.floor((window.innerWidth - 16 - others) / CELL));
+  }
+
+  function openOverflowPanel() {
+    panelApp = null;
+    panelKind = 'overflow';
+    openPanel(moreBtn, (p) => {
+      p.appendChild(h('div', 'mh', 'Diğer uygulamalar'));
+      for (const app of overflow) {
+        const row = h('button', `mi ${app.windows.some((w) => w.active) ? 'current' : ''}`);
+        const ico = h('span', 'ico');
+        const letter = h('span', 'letter', (app.name || '?').trim().charAt(0).toUpperCase());
+        letter.style.background = letterStyle(app);
+        const img = document.createElement('img');
+        img.alt = '';
+        img.hidden = true;
+        ico.append(letter, img);
+        getIcon(app.icon).then((src) => {
+          if (!src) return;
+          img.onload = () => { img.hidden = false; letter.hidden = true; };
+          img.src = src;
+        });
+        row.append(ico, h('span', 'label', tipText(app)));
+        if (app.windows.length === 1) row.appendChild(h('span', 'dot'));
+        row.addEventListener('click', (e) => appClick(app, moreBtn, e));
+        row.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openAppPanel(app, moreBtn, true);
+        });
+        p.appendChild(row);
+      }
+    });
+  }
+
   let firstRender = true;
   function render() {
     const visible = apps.filter((a) => a.windows.length > 0 || (a.pinned && settings.show_pinned));
     const seen = new Set();
     let prev = null;
 
-    for (const app of visible) {
+    // The "…" button needs a slot of its own, so one icon fewer fits.
+    const capacity = appCapacity();
+    const fits = visible.length <= capacity;
+    const shown = fits ? visible : visible.slice(0, Math.max(0, capacity - 1));
+    overflow = fits ? [] : visible.slice(shown.length);
+
+    for (const app of shown) {
       let el = cells.get(app.id);
       if (!el) {
         el = createCell(app);
@@ -251,6 +313,17 @@
       setTimeout(remove, 400);
     }
 
+    moreBtn.hidden = overflow.length === 0;
+    if (overflow.length) {
+      if (appsEl.lastElementChild !== moreBtn) appsEl.appendChild(moreBtn);
+      moreBtn.classList.toggle('active', overflow.some((a) => a.windows.some((w) => w.active)));
+      // One marker if anything behind the button is running.
+      const inds = moreBtn.querySelector('.inds');
+      const want = overflow.some((a) => a.windows.length) ? 1 : 0;
+      while (inds.children.length < want) inds.appendChild(document.createElement('i'));
+      while (inds.children.length > want) inds.lastChild.remove();
+    }
+
     dock.classList.toggle('no-apps', visible.length === 0);
 
     if (firstRender && visible.length) {
@@ -267,10 +340,26 @@
       const cur = apps.find((a) => a.id === panelApp.id);
       if (!cur || (!panelActions && cur.windows.length < 2)) closePanel();
       else if (JSON.stringify(cur.windows.map((w) => [w.hwnd, w.title, w.active])) !== panelSig) {
-        openAppPanel(cur, cells.get(cur.id), panelActions);
+        openAppPanel(cur, cells.get(cur.id) || moreBtn, panelActions);
       }
     }
+    if (panelKind === 'overflow') {
+      if (overflow.length) openOverflowPanel();
+      else closePanel();
+    }
     pulse();
+  }
+
+  // The room for app icons changes when the screen or a widget changes
+  // size; lay the row out again then (at most once per frame).
+  let renderQueued = false;
+  function queueRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      render();
+    });
   }
 
   function launchApp(app, el) {
@@ -736,6 +825,8 @@
     setInterval(checkUpdate, 4 * 3600 * 1000);
 
     new ResizeObserver(() => syncRegions()).observe(dock);
+    new ResizeObserver(queueRender).observe($('widgets'));
+    window.addEventListener('resize', queueRender);
     setInterval(syncRegions, 1000); // safety net
   }
 
@@ -804,6 +895,14 @@
     };
     window.__mock = {
       update: (v) => { updateVersion = v; updateStatus = v ? 'new' : 'ok'; renderUpdate(); },
+      many: (n) => {
+        const names = ['Hesap Makinesi', 'Fotoğraflar', 'Ayarlar', 'Spotify', 'Discord', 'Paint', 'Excel', 'Word', 'Slack', 'Steam', 'OBS', 'Figma', 'Blender', 'Teams', 'Zoom', 'Notepad'];
+        for (let i = 0; i < n; i++) {
+          const name = names[i % names.length];
+          list = [...list, { id: `extra-${i}`, name, pinned: false, icon: '', windows: i % 4 === 3 ? [win(`${name} 1`), win(`${name} 2`)] : [win(`${name} - pencere`)] }];
+        }
+        emit('state', list);
+      },
       limit: () => emit('claude', { ...claudeStats, limit_type: 'five_hour', limit_resets_at: now + 5400 }),
       add: () => { if (extra.length) { list = [...list, extra.shift()]; emit('state', list); } },
       remove: () => { const i = list.findIndex((a) => !a.pinned); if (i >= 0) { extra.push(list[i]); list = list.filter((_, j) => j !== i); emit('state', list); } },
@@ -812,7 +911,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.2.0' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.2.1' };
         case 'get_claude': return claudeStats;
         case 'get_state': return list;
         case 'get_icon': return icons[args.key] || null;
