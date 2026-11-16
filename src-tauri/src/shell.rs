@@ -50,6 +50,8 @@ pub fn action(name: &str) {
         "notifications" => chord(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
         "desktop" => chord(&[VK_LWIN, VIRTUAL_KEY(b'D' as u16)]),
         "taskmgr" => chord(&[VK_CONTROL, VK_SHIFT, VK_ESCAPE]),
+        // Moves keyboard focus to the Windows tray ("show hidden icons").
+        "tray" => chord(&[VK_LWIN, VIRTUAL_KEY(b'B' as u16)]),
         other => util::log(format!("shell: unknown action {:?}", other)),
     }
 }

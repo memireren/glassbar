@@ -13,6 +13,7 @@ mod settings;
 mod shell;
 mod sysinfo;
 mod taskbar;
+mod tray;
 mod util;
 mod wallpaper;
 mod winlist;
@@ -62,6 +63,9 @@ fn main() {
             dock::set_backdrop_rect,
             dock::backdrop_frame,
             dock::open_releases,
+            dock::get_tray,
+            dock::launch_tray,
+            dock::tray_peek,
             dock::activate,
             dock::close_window,
             dock::launch,

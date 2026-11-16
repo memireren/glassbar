@@ -733,6 +733,60 @@
   $('claude').addEventListener('mouseenter', () => showTip($('claude'), claudeTip));
   $('claude').addEventListener('mouseleave', hideTip);
 
+  // ------------------------------------------- background apps (tray)
+  // The dock's version of "show hidden icons": programs that are running
+  // with a tray icon but have no window. Clicking one starts it again,
+  // which brings its window up. Their own right-click menus live in the
+  // real Windows tray, which the last row reveals for a few seconds.
+
+  async function openTrayPanel() {
+    panelApp = null;
+    panelKind = 'tray';
+    let list = [];
+    try {
+      list = (await invoke('get_tray')) || [];
+    } catch (e) {
+      invoke('log_js', { msg: `tray list failed: ${e}` });
+    }
+    if (panelKind !== 'tray') return; // closed or replaced while loading
+    openPanel($('tray'), (p) => {
+      p.appendChild(h('div', 'mh', 'Arka planda çalışanlar'));
+      if (!list.length) p.appendChild(h('div', 'note', 'Şu an arka planda simgesi olan bir uygulama yok.'));
+      for (const app of list) {
+        const row = h('button', 'mi');
+        const ico = h('span', 'ico');
+        const letter = h('span', 'letter', (app.name || '?').trim().charAt(0).toUpperCase());
+        letter.style.background = letterStyle(app);
+        const img = document.createElement('img');
+        img.alt = '';
+        img.hidden = true;
+        ico.append(letter, img);
+        if (app.icon) {
+          img.onload = () => { img.hidden = false; letter.hidden = true; };
+          img.src = app.icon;
+        }
+        row.append(ico, h('span', 'label', app.name));
+        row.addEventListener('click', () => {
+          closePanel();
+          invoke('launch_tray', { id: app.id });
+        });
+        p.appendChild(row);
+      }
+      p.appendChild(h('div', 'msep'));
+      p.appendChild(item('Windows simge alanını göster', () => {
+        closePanel();
+        invoke('tray_peek');
+      }));
+    });
+  }
+  $('tray').addEventListener('click', () => {
+    hideTip();
+    if (panelKind === 'tray') closePanel();
+    else openTrayPanel();
+  });
+  $('tray').addEventListener('mouseenter', () => showTip($('tray'), () => 'Arka planda çalışanlar'));
+  $('tray').addEventListener('mouseleave', hideTip);
+
   // ------------------------------------------------------ update check
   // The source repo is private, so the dock cannot ask GitHub about
   // releases. It reads one small public file that holds the newest
@@ -911,8 +965,13 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.2.2' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.3.0' };
         case 'get_claude': return claudeStats;
+        case 'get_tray': return [
+          { id: 'c:\\discord.exe', name: 'Discord', icon: iconFor('D', '#5865f2') },
+          { id: 'c:\\steam.exe', name: 'Steam', icon: iconFor('S', '#1b2838') },
+          { id: 'c:\\onedrive.exe', name: 'OneDrive - Kişisel', icon: null },
+        ];
         case 'get_state': return list;
         case 'get_icon': return icons[args.key] || null;
         case 'get_wallpaper': return { image: paintWall(), color: '#1d2430' };

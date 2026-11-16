@@ -11,7 +11,8 @@
 //! launch, or the uninstaller undo everything.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM};
@@ -30,6 +31,33 @@ const HIDDEN: u8 = 2;
 
 /// The mode the dock wants. `ensure()` makes Windows match it.
 static MODE: AtomicU8 = AtomicU8::new(UNTOUCHED);
+
+/// While the clock is before this (unix milliseconds), "hide" mode lets
+/// the taskbar stay visible. See `peek`.
+static PEEK_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn peeking() -> bool {
+    now_ms() < PEEK_UNTIL.load(Ordering::SeqCst)
+}
+
+/// Shows the real taskbar for a few seconds even in "hide" mode, so the
+/// user can reach the Windows tray icons and their menus. It is hidden
+/// again by the next `enforce()` after the time is up.
+pub fn peek(seconds: u64) {
+    PEEK_UNTIL.store(now_ms() + seconds * 1000, Ordering::SeqCst);
+    if let Some(h) = tray() {
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+    }
+}
 
 fn state_path() -> PathBuf {
     util::data_dir().join("taskbar_state.json")
@@ -100,7 +128,7 @@ pub fn ensure() {
     }
     unsafe {
         let visible = IsWindowVisible(h).as_bool();
-        if m == HIDDEN && visible {
+        if m == HIDDEN && visible && !peeking() {
             let _ = ShowWindow(h, SW_HIDE);
         } else if m == AUTOHIDE && !visible {
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
@@ -136,7 +164,7 @@ pub fn describe() -> String {
 /// Windows re-shows the taskbar on its own now and then (opening Start, for
 /// example). Called on every window event to hide it again in "hide" mode.
 pub fn enforce() {
-    if MODE.load(Ordering::SeqCst) != HIDDEN {
+    if MODE.load(Ordering::SeqCst) != HIDDEN || peeking() {
         return;
     }
     if let Some(h) = tray() {

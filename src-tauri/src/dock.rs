@@ -6,7 +6,7 @@
 //! transparent, and a window region clips it to just the visible pieces, so
 //! clicks anywhere else go straight through to whatever is underneath.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -47,7 +47,7 @@ use crate::claude::{self, ClaudeStats};
 use crate::settings::{self, Settings};
 use crate::sysinfo::Sampler;
 use crate::winlist::{AppEntry, Tracker};
-use crate::{icons, shell, taskbar, util, wallpaper, winlist};
+use crate::{icons, shell, taskbar, tray, util, wallpaper, winlist};
 
 /// Height of the screen strip reserved for the dock, in logical pixels:
 /// 4 gap below + 44 dock, nothing above, so a maximised window ends exactly
@@ -127,6 +127,8 @@ pub struct Shared {
     launch: Mutex<HashMap<String, String>>,
     wallpaper: Mutex<Option<WallPayload>>,
     claude: Mutex<Option<ClaudeStats>>,
+    /// Background apps last listed for the UI; only these may be launched.
+    tray_ids: Mutex<HashSet<String>>,
     wake_tx: SyncSender<()>,
 }
 
@@ -650,6 +652,7 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         launch: Mutex::new(HashMap::new()),
         wallpaper: Mutex::new(None),
         claude: Mutex::new(None),
+        tray_ids: Mutex::new(HashSet::new()),
         wake_tx: tx,
     });
     let _ = SHARED.set(s.clone());
@@ -792,6 +795,45 @@ pub fn get_wallpaper() -> Option<WallPayload> {
 #[tauri::command]
 pub fn get_claude() -> Option<ClaudeStats> {
     shared().and_then(|s| s.claude.lock().unwrap().clone())
+}
+
+/// Background apps for the "hidden icons" list: running programs that
+/// have a tray icon and no window in the dock.
+#[tauri::command]
+pub fn get_tray() -> Vec<tray::TrayApp> {
+    let Some(s) = shared() else { return Vec::new() };
+    let shown: HashSet<String> = s
+        .snapshot
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| !a.windows.is_empty())
+        .map(|a| a.id.clone())
+        .collect();
+    let apps = tray::list(&shown);
+    *s.tray_ids.lock().unwrap() = apps.iter().map(|a| a.id.clone()).collect();
+    apps
+}
+
+/// Starts a background app again, which brings its window up. Only
+/// programs from the last `get_tray` list are accepted.
+#[tauri::command]
+pub fn launch_tray(id: String) {
+    let Some(s) = shared() else { return };
+    if s.tray_ids.lock().unwrap().contains(&id) {
+        shell::open(&id);
+    } else {
+        util::log(format!("launch_tray: not in the list: {:?}", id));
+    }
+}
+
+/// Shows the real Windows taskbar for a few seconds with focus on its
+/// tray, for the icon menus the dock cannot offer itself.
+#[tauri::command]
+pub fn tray_peek() {
+    taskbar::peek(12);
+    shell::action("tray");
+    wake();
 }
 
 /// The UI says which part of the dock window it wants a live picture of
