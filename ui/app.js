@@ -521,7 +521,10 @@
   let pointerInside = false; // over the dock or an open panel
   function scheduleClose() {
     clearTimeout(closeTimer);
-    closeTimer = panel.hidden ? 0 : setTimeout(closePanel, 650);
+    // The hidden-icons list stays until a click somewhere else (the
+    // backend reports those, see `outside_click`): its icons open menus
+    // and windows of other programs, and it should not vanish meanwhile.
+    closeTimer = panel.hidden || panelKind === 'tray' ? 0 : setTimeout(closePanel, 650);
   }
   for (const el of [dock, panel]) {
     el.addEventListener('mouseenter', () => {
@@ -644,6 +647,19 @@
     set('cpu-bar', 'cpu-v', s.cpu);
     set('mem-bar', 'mem-v', s.mem);
 
+    if ('volume' in s) applyVolume(s.volume, s.muted);
+    if ('net' in s) {
+      const net = $('btn-net');
+      net.querySelector('.net-wifi').toggleAttribute('hidden', s.net !== 'wifi');
+      net.querySelector('.net-eth').toggleAttribute('hidden', s.net !== 'ethernet');
+      net.querySelector('.net-none').toggleAttribute('hidden', s.net === 'wifi' || s.net === 'ethernet');
+      // Wi-Fi arcs light up with the signal: 5 bars = all three.
+      net.querySelector('.w1').classList.toggle('dim', s.net_bars < 1);
+      net.querySelector('.w2').classList.toggle('dim', s.net_bars < 3);
+      net.querySelector('.w3').classList.toggle('dim', s.net_bars < 4);
+      net.dataset.tip = { wifi: 'Wi-Fi bağlı', ethernet: 'Kablolu ağ bağlı' }[s.net] || 'İnternet bağlantısı yok';
+    }
+
     const batt = $('batt');
     const was = batt.hidden;
     batt.hidden = !s.battery_present;
@@ -654,6 +670,51 @@
       batt.classList.toggle('low', !s.charging && s.battery <= 20);
     }
     if (was !== batt.hidden) pulse(120);
+  }
+
+  // The volume icon: waves fade as the level drops, a cross when muted.
+  let volumeLevel = -1;
+  function applyVolume(level, muted) {
+    volumeLevel = level;
+    const btn = $('btn-volume');
+    btn.classList.toggle('none', level < 0);
+    btn.classList.toggle('muted', !!muted && level >= 0);
+    btn.classList.toggle('zero', level === 0);
+    btn.classList.toggle('low', level > 0 && level < 50);
+    btn.dataset.tip = level < 0 ? 'Ses aygıtı yok' : muted ? 'Ses kapalı' : `Ses: ${level}%`;
+  }
+  {
+    const btn = $('btn-volume');
+    // Wheel over the icon changes the volume, right click mutes.
+    let pending = 0;
+    let busy = false;
+    const flush = async () => {
+      if (busy || !pending) return;
+      busy = true;
+      const delta = pending;
+      pending = 0;
+      try {
+        const res = await invoke('volume_step', { delta });
+        if (res) {
+          applyVolume(res[0], res[1]);
+          tip.textContent = btn.dataset.tip;
+        }
+      } finally {
+        busy = false;
+        flush();
+      }
+    };
+    btn.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      pending += e.deltaY < 0 ? 2 : -2;
+      flush();
+    }, { passive: false });
+    btn.addEventListener('contextmenu', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const res = await invoke('volume_mute');
+      if (res) applyVolume(res[0], res[1]);
+    });
   }
 
   function applyWall(p) {
@@ -697,7 +758,7 @@
 
     const visible = {
       'btn-search': 'ui_show_search', 'btn-taskview': 'ui_show_taskview', batt: 'ui_show_battery',
-      tray: 'ui_show_tray', 'btn-quick': 'ui_show_quick', 'btn-bell': 'ui_show_bell', clock: 'ui_show_clock',
+      tray: 'ui_show_tray', 'btn-quick': 'ui_show_quick', 'btn-volume': 'ui_show_volume', 'btn-net': 'ui_show_network', 'btn-bell': 'ui_show_bell', clock: 'ui_show_clock',
     };
     for (const [id, key] of Object.entries(visible)) $(id).classList.toggle('off', !opt(key));
     $('date').classList.toggle('off', !opt('ui_show_date'));
@@ -870,7 +931,6 @@
         // `live` entries are real tray icons. The others come from a
         // fallback list and can only be started again.
         const send = (kind) => {
-          closePanel();
           if (app.live) invoke('tray_click', { id: app.id, kind });
           else if (kind !== 'right') invoke('launch_tray', { id: app.id });
         };
@@ -977,6 +1037,8 @@
     await listen('claude', (e) => { claude = e.payload; renderClaude(); });
     await listen('backdrop', pullFrame);
     await listen('settings', (e) => applySettings(e.payload));
+    // A mouse button went down somewhere that is not the dock.
+    await listen('outside_click', () => { hideTip(); closePanel(); });
 
     // From here the backend hides the Windows taskbar and shows the dock.
     applySettings(await invoke('ready'));
@@ -1079,7 +1141,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.6.0' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.6.1' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [
@@ -1104,7 +1166,7 @@
           return null;
       }
     };
-    setTimeout(() => emit('sys', { cpu: 23, mem: 61, battery_present: true, battery: 82, charging: false }), 300);
+    setTimeout(() => emit('sys', { cpu: 23, mem: 61, battery_present: true, battery: 82, charging: false, volume: 40, muted: false, net: 'wifi', net_bars: 3 }), 300);
 
     // A fake window that slides back and forth behind the dock, and a fake
     // "screen capture" of it, to exercise the live glass.

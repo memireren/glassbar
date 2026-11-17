@@ -1,7 +1,11 @@
-//! CPU, memory and battery readings for the stats widget.
+//! CPU, memory, battery, volume and network readings for the widgets.
 
 use serde::Serialize;
+use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
@@ -13,6 +17,87 @@ pub struct SysStats {
     pub battery_present: bool,
     pub battery: u32,
     pub charging: bool,
+    /// Speaker volume 0-100, or -1 when there is no audio device.
+    pub volume: i32,
+    pub muted: bool,
+    /// "wifi", "ethernet" or "none" (no internet connection).
+    pub net: String,
+    /// Wi-Fi signal strength 0-5 (0 when not on Wi-Fi).
+    pub net_bars: u32,
+}
+
+/// The default speaker's volume control. COM must be usable on the calling
+/// thread; `com_init` takes care of that.
+fn endpoint() -> Option<IAudioEndpointVolume> {
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
+    }
+}
+
+/// Makes COM usable on this thread. Harmless to call repeatedly.
+pub fn com_init() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+/// (volume 0-100, muted), or None without an audio device.
+pub fn volume() -> Option<(i32, bool)> {
+    let ep = endpoint()?;
+    unsafe {
+        let level = ep.GetMasterVolumeLevelScalar().ok()?;
+        let muted = ep.GetMute().map(|m| m.as_bool()).unwrap_or(false);
+        Some(((level * 100.0).round() as i32, muted))
+    }
+}
+
+/// Changes the volume by `delta` percent points and returns the new state.
+pub fn change_volume(delta: i32) -> Option<(i32, bool)> {
+    let ep = endpoint()?;
+    unsafe {
+        let now = ep.GetMasterVolumeLevelScalar().ok()?;
+        let next = (now + delta as f32 / 100.0).clamp(0.0, 1.0);
+        let _ = ep.SetMasterVolumeLevelScalar(next, std::ptr::null());
+        // Turning the volume up while muted un-mutes, as the volume keys do.
+        if delta > 0 {
+            let _ = ep.SetMute(false, std::ptr::null());
+        }
+    }
+    volume()
+}
+
+pub fn toggle_mute() -> Option<(i32, bool)> {
+    let ep = endpoint()?;
+    unsafe {
+        let muted = ep.GetMute().map(|m| m.as_bool()).unwrap_or(false);
+        let _ = ep.SetMute(!muted, std::ptr::null());
+    }
+    volume()
+}
+
+/// ("wifi" | "ethernet" | "none", Wi-Fi bars 0-5)
+pub fn network() -> (String, u32) {
+    let none = ("none".to_string(), 0);
+    let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() else { return none };
+    let online = profile
+        .GetNetworkConnectivityLevel()
+        .map(|l| l == NetworkConnectivityLevel::InternetAccess || l == NetworkConnectivityLevel::ConstrainedInternetAccess)
+        .unwrap_or(false);
+    if !online {
+        return none;
+    }
+    if profile.IsWlanConnectionProfile().unwrap_or(false) {
+        let bars = profile
+            .GetSignalBars()
+            .ok()
+            .and_then(|b| b.Value().ok())
+            .unwrap_or(0) as u32;
+        ("wifi".to_string(), bars.min(5))
+    } else {
+        ("ethernet".to_string(), 0)
+    }
 }
 
 fn ft(f: FILETIME) -> u64 {
@@ -75,12 +160,19 @@ impl Sampler {
             && ps.BatteryFlag != 255
             && ps.BatteryLifePercent <= 100;
 
+        let vol = volume();
+        let (net, net_bars) = network();
+
         SysStats {
             cpu,
             mem: mem_pct,
             battery_present,
             battery: if battery_present { ps.BatteryLifePercent as u32 } else { 0 },
             charging: ps.ACLineStatus == 1,
+            volume: vol.map(|v| v.0).unwrap_or(-1),
+            muted: vol.map(|v| v.1).unwrap_or(false),
+            net,
+            net_bars,
         }
     }
 }

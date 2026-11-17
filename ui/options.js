@@ -23,6 +23,8 @@ window.GlassOptions = (() => {
     ui_show_battery: true,
     ui_show_tray: true,
     ui_show_quick: true,
+    ui_show_volume: true,
+    ui_show_network: true,
     ui_show_bell: true,
   };
 

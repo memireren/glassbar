@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, ShowWindowAsync, SystemParametersInfoW, MSLLHOOKSTRUCT, SPIF_SENDCHANGE, SPI_SETWORKAREA, SW_MAXIMIZE, SW_RESTORE, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
@@ -216,7 +216,8 @@ fn layout(s: &Shared) {
             let mut abd = appbar_data(hwnd);
             if reserve {
                 if !s.appbar_registered.swap(true, Ordering::SeqCst) {
-                    SHAppBarMessage(ABM_NEW, &mut abd);
+                    let ok = SHAppBarMessage(ABM_NEW, &mut abd);
+                    util::log(format!("appbar: registered with Windows -> {}", ok));
                 }
                 abd.uEdge = ABE_BOTTOM;
                 abd.rc = RECT {
@@ -246,6 +247,88 @@ fn layout(s: &Shared) {
     };
     if changed {
         util::log(format!("layout: {:?}", g));
+    }
+}
+
+/// Set while the work area was shrunk by us directly (see below).
+static WORK_AREA_FORCED: AtomicBool = AtomicBool::new(false);
+
+fn set_work_area(rc: RECT) {
+    let mut rc = rc;
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut std::ffi::c_void),
+            SPIF_SENDCHANGE,
+        );
+    }
+}
+
+/// Makes sure maximised windows really end at the dock's top edge.
+///
+/// Reserving the strip is a request to Windows (the AppBar registration in
+/// `layout`). If the work area shows that the request had no effect, the
+/// work area is set directly instead, and windows that are already
+/// maximised are fitted to it. Called every few seconds from the watcher.
+fn ensure_work_area(s: &Shared) {
+    if !s.ready.load(Ordering::SeqCst) || s.cleaned.load(Ordering::SeqCst) {
+        return;
+    }
+    let (reserve, dock_scale) = {
+        let st = s.settings.lock().unwrap();
+        (st.reserve_space, st.dock_scale())
+    };
+    let g = *s.geometry.lock().unwrap();
+    if g.right <= g.left {
+        return;
+    }
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let want_bottom = g.bottom - g.strip_h(dock_scale);
+        if reserve {
+            if work.bottom > want_bottom + 2 {
+                if !WORK_AREA_FORCED.swap(true, Ordering::SeqCst) {
+                    util::log(format!(
+                        "work area: ends at {} but should end at {}; setting it directly",
+                        work.bottom, want_bottom
+                    ));
+                }
+                set_work_area(RECT { bottom: want_bottom, ..work });
+                // Windows maximised before this still have the old size.
+                for h in winlist::maximised_on_primary(s.own_pid) {
+                    let _ = ShowWindowAsync(h, SW_RESTORE);
+                    let _ = ShowWindowAsync(h, SW_MAXIMIZE);
+                }
+            }
+        } else if WORK_AREA_FORCED.swap(false, Ordering::SeqCst) {
+            set_work_area(mi.rcMonitor);
+        }
+    }
+}
+
+/// Gives the whole screen back if `ensure_work_area` had to step in.
+fn release_work_area() {
+    if !WORK_AREA_FORCED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            set_work_area(mi.rcMonitor);
+        }
     }
 }
 
@@ -370,6 +453,23 @@ fn tray_flyout_open() -> bool {
             _ => false,
         }
     }
+}
+
+/// Sees every mouse button press system-wide, only to tell the UI when
+/// one lands outside the dock: that is what closes an open list or menu.
+/// (The dock never has focus, so it cannot notice this any other way.)
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let msg = wparam.0 as u32;
+    if code >= 0 && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) {
+        if let Some(s) = SHARED.get() {
+            let at = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
+            let root = GetAncestor(WindowFromPoint(at), GA_ROOT);
+            if root.0 as isize != s.hwnd {
+                let _ = s.app.emit("outside_click", ());
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
 }
 
 /// Sees every key press system-wide, only to notice the screenshot keys
@@ -534,7 +634,10 @@ fn hook_thread() {
         if SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0).is_err() {
             util::log("hook: no keyboard hook; the dock will be missing from PrtSc screenshots");
         }
-        // Both kinds of hook are delivered through this thread's message loop.
+        if SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).is_err() {
+            util::log("hook: no mouse hook; lists will close on a timer instead of on a click elsewhere");
+        }
+        // All of these hooks are delivered through this thread's message loop.
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -575,6 +678,7 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
             tracker.refresh_pinned();
             taskbar::ensure();
             ensure_styles(own);
+            ensure_work_area(&s);
             if diag_left > 0 && s.ready.load(Ordering::SeqCst) {
                 diag_left -= 1;
                 log_bottom_corner(&s);
@@ -660,6 +764,7 @@ fn ensure_styles(hwnd: HWND) {
 
 /// Things that change slowly: system stats every 2 s, wallpaper every 4 s.
 fn slow_thread(s: Arc<Shared>) {
+    crate::sysinfo::com_init(); // for the volume readings
     let mut sampler = Sampler::default();
     let mut last_sig: Option<(String, u64, String, Geometry)> = None;
     let mut fails = 0u32;
@@ -851,6 +956,7 @@ pub fn cleanup() {
                     SHAppBarMessage(ABM_REMOVE, &mut abd);
                 }
             }
+            release_work_area();
             taskbar::restore();
         }
         None => {
@@ -978,6 +1084,20 @@ pub fn tray_peek() {
     taskbar::peek(12);
     shell::action("tray");
     wake();
+}
+
+/// Turns the speaker volume up or down by `delta` percent points (the
+/// mouse wheel over the volume icon). Returns [volume, muted].
+#[tauri::command(async)]
+pub fn volume_step(delta: i32) -> Option<(i32, bool)> {
+    crate::sysinfo::com_init();
+    crate::sysinfo::change_volume(delta.clamp(-20, 20))
+}
+
+#[tauri::command(async)]
+pub fn volume_mute() -> Option<(i32, bool)> {
+    crate::sysinfo::com_init();
+    crate::sysinfo::toggle_mute()
 }
 
 /// The UI says which part of the dock window it wants a live picture of
@@ -1181,8 +1301,16 @@ pub async fn open_settings(app: AppHandle) {
     .maximizable(false)
     .center()
     .build();
-    if let Err(e) = built {
-        util::log(format!("settings window: {}", e));
+    match built {
+        // A window created by a program that is not in the foreground (the
+        // dock never is) can open behind everything else. Bring it forward
+        // explicitly, as the "already open" path above does.
+        Ok(w) => {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+        Err(e) => util::log(format!("settings window: {}", e)),
     }
 }
 

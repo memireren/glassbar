@@ -1,6 +1,6 @@
 [package]
 name = "glassbar"
-version = "0.6.0"
+version = "0.6.1"
 description = "A glass dock that replaces the Windows taskbar"
 edition = "2021"
 
@@ -25,6 +25,10 @@ strip = true
 [dependencies.windows]
 version = "0.62"
 features = [
+  "Foundation",
+  "Networking_Connectivity",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Graphics_Gdi",

@@ -261,6 +261,15 @@ body.gl:not([data-theme="midnight"]) .glass::before { display: none; }
   45% { transform: translateY(-5px); }
 }
 
+/* Volume and network: parts of the icon fade with the level */
+#btn-volume .vx { display: none; }
+#btn-volume.muted .v1, #btn-volume.muted .v2 { display: none; }
+#btn-volume.muted .vx { display: inline; }
+#btn-volume.low .v2 { opacity: 0.28; }
+#btn-volume.zero .v1, #btn-volume.zero .v2 { opacity: 0.28; }
+#btn-net .dim { opacity: 0.28; }
+#btn-net .w0 { fill: currentColor; stroke: none; }
+
 /* The "…" button for apps that do not fit */
 .app.more svg { fill: currentColor; opacity: 0.9; filter: drop-shadow(var(--text-shadow)); }
 

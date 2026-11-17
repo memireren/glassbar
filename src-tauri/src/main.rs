@@ -77,6 +77,8 @@ fn main() {
             dock::launch_tray,
             dock::tray_peek,
             dock::tray_click,
+            dock::volume_step,
+            dock::volume_mute,
             dock::activate,
             dock::close_window,
             dock::launch,

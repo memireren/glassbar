@@ -28,7 +28,7 @@ Ayarlar penceresi üstte sekmelere ayrılır:
 | Hakkında | Sürüm, güncelleme denetimi, görünümü sıfırlama, kapatma |
 
 Görünüm seçeneklerinin listesi ve varsayılanları `ui/options.js` içindedir. Yeni bir seçenek eklemek için oraya bir satır, `ui/settings.html` içine bir kontrol ve `ui/app.js` içindeki `applyOptions` fonksiyonuna uygulayan kodu eklemek yeterlidir; arka uçta değişiklik gerekmez.
-- Sağ tarafta Claude kullanımı, CPU / RAM, pil, hızlı ayarlar, bildirim merkezi ve saat var.
+- Sağ tarafta Claude kullanımı, CPU / RAM, pil, ağ, ses, hızlı ayarlar, bildirim merkezi ve saat var. Ses simgesinin üzerinde fare tekerleği sesi değiştirir, sağ tık sessize alır.
 - **Canlı cam:** dock, arkasındaki pencereyi ya da duvar kağıdını camın içinden gösterir; kenarlarda görüntüyü mercek gibi büker.
 - Ekranı kaplayan pencere dock'un üst çizgisinde biter (ayarlardan kapatılabilir; o zaman pencereler tüm ekranı kullanır ve dock üstlerinde durur).
 - Windows ile birlikte başlar (ayarlardan kapatılabilir).
