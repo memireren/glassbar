@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGN_OR,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SNAPSHOT};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -32,10 +32,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, IsIconic, IsWindow, RegisterWindowMessageW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, UnhookWindowsHookEx, HHOOK, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
@@ -148,7 +148,7 @@ fn shared() -> Option<Arc<Shared>> {
 }
 
 /// Asks the watcher thread to refresh the window list now.
-fn wake() {
+pub fn wake() {
     if let Some(s) = SHARED.get() {
         let _ = s.wake_tx.try_send(());
     }
@@ -566,13 +566,41 @@ unsafe extern "system" fn win_event_proc(
     wake();
 }
 
+/// Thread id of `hook_thread`, and the mouse hook while it is installed.
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+const MSG_MOUSE_WATCH: u32 = WM_APP + 2;
+
+/// Installs or removes the mouse hook. Must run on `hook_thread`, whose
+/// message loop delivers the hook's calls.
+unsafe fn set_mouse_hook(on: bool) {
+    let current = MOUSE_HOOK.load(Ordering::SeqCst);
+    if on && current == 0 {
+        match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) {
+            Ok(h) => MOUSE_HOOK.store(h.0 as isize, Ordering::SeqCst),
+            Err(e) => util::log(format!("hook: no mouse hook ({}); lists close on a timer", e)),
+        }
+    } else if !on && current != 0 {
+        let _ = UnhookWindowsHookEx(HHOOK(current as *mut std::ffi::c_void));
+        MOUSE_HOOK.store(0, Ordering::SeqCst);
+    }
+}
+
 fn hook_thread() {
     unsafe {
+        HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+        // Only a handful of rare, window-level events are hooked here.
+        //
+        // Earlier versions also hooked show/hide/destroy/rename for every
+        // object on the system. Those fire constantly (every control, every
+        // caret move), and merely asking for them makes browsers and
+        // Electron apps switch on their accessibility machinery, which
+        // slows the whole machine. New, closed and renamed windows now
+        // arrive through the shell hook in tray_host.rs, the mechanism
+        // taskbars are meant to use; a half-second poll backs it up.
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE), // destroy, show, hide
-            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ];
         for (min, max) in ranges {
@@ -592,12 +620,16 @@ fn hook_thread() {
         if SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0).is_err() {
             util::log("hook: no keyboard hook; the dock will be missing from PrtSc screenshots");
         }
-        if SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).is_err() {
-            util::log("hook: no mouse hook; lists will close on a timer instead of on a click elsewhere");
-        }
-        // All of these hooks are delivered through this thread's message loop.
+        // The mouse hook is NOT installed here: it sees every mouse move on
+        // the system, so it only exists while a list is open (watch_outside).
+
+        // The hooks are delivered through this thread's message loop.
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd.0.is_null() && msg.message == MSG_MOUSE_WATCH {
+                set_mouse_hook(msg.wParam.0 != 0);
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -607,7 +639,8 @@ fn hook_thread() {
 // --------------------------------------------------------------- threads
 
 /// Keeps the app list current. Wakes on window events, and at least every
-/// 700 ms as a safety net.
+/// half second as a safety net; never more often than about 8 times a
+/// second, however fast events arrive.
 fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -618,13 +651,17 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
     let mut last_slow: Option<Instant> = None;
     let mut backdrop_retry: Option<Instant> = None;
     let mut diag_left = 2u32;
+    let mut last_pass = Instant::now();
     let mut work_area_reported = false;
 
     loop {
-        let _ = rx.recv_timeout(Duration::from_millis(700));
-        // Let a burst of events settle, then handle them as one.
-        std::thread::sleep(Duration::from_millis(35));
+        let _ = rx.recv_timeout(Duration::from_millis(500));
+        // Let a burst of events settle, then handle them as one, and keep
+        // a minimum distance between two passes.
+        let since = last_pass.elapsed();
+        std::thread::sleep(Duration::from_millis(35).max(Duration::from_millis(120).saturating_sub(since)));
         while rx.try_recv().is_ok() {}
+        last_pass = Instant::now();
 
         if s.cleaned.load(Ordering::SeqCst) {
             continue;
@@ -1054,6 +1091,20 @@ pub fn volume_step(delta: i32) -> Option<(i32, bool)> {
 pub fn volume_mute() -> Option<(i32, bool)> {
     crate::sysinfo::com_init();
     crate::sysinfo::toggle_mute()
+}
+
+/// The UI calls this when a list or menu opens (true) and closes (false).
+/// While one is open, mouse presses outside the dock are reported so it
+/// can close. The hook behind that is removed again afterwards, because a
+/// mouse hook costs a little on every mouse move system-wide.
+#[tauri::command]
+pub fn watch_outside(on: bool) {
+    let thread = HOOK_THREAD.load(Ordering::SeqCst);
+    if thread != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(thread, MSG_MOUSE_WATCH, WPARAM(on as usize), LPARAM(0));
+        }
+    }
 }
 
 /// The UI says which part of the dock window it wants a live picture of

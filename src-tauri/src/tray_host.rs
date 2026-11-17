@@ -21,7 +21,7 @@
 
 use std::ffi::c_void;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use base64::Engine;
@@ -36,7 +36,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, DrawIconEx,
     GetCursorPos, GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindow, PostMessageW,
-    RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW, SetTimer,
+    RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW, SetTimer,
     SetWindowPos, TranslateMessage, DI_NORMAL, HICON, HWND_BOTTOM, HWND_BROADCAST, HWND_TOPMOST, MSG, SWP_NOMOVE, SWP_NOSIZE,
     SMTO_ABORTIFHUNG, SWP_NOACTIVATE, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
@@ -83,12 +83,18 @@ struct Icon {
     tip: String,
     version: u32,
     hidden: bool,
+    /// The icon's pixels (32x32 RGBA) and a hash of them. The PNG for the
+    /// UI is made from them only when the list is actually shown.
+    rgba: Option<Vec<u8>>,
+    rgba_hash: u64,
     png: Option<String>,
 }
 
 static ICONS: Mutex<Vec<Icon>> = Mutex::new(Vec::new());
 /// Our own "Shell_TrayWnd" window (0 until created).
 static HOST: AtomicIsize = AtomicIsize::new(0);
+/// Id of the "SHELLHOOK" message (0 until registered).
+static SHELL_HOOK: AtomicU32 = AtomicU32::new(0);
 /// True while the host has stepped behind Explorer's taskbar on purpose.
 static STEPPED_ASIDE: AtomicBool = AtomicBool::new(false);
 static ASIDE_GATE: Mutex<()> = Mutex::new(());
@@ -140,10 +146,33 @@ fn text_at(data: &[u8], at: usize, units: usize) -> String {
     String::from_utf16_lossy(&wide)
 }
 
-/// Draws an icon into a 32x32 PNG. The icon is drawn once on black and
-/// once on white; comparing the two gives the transparency of every pixel
-/// whatever kind of icon it is (alpha channel or old-style mask).
-unsafe fn icon_png(hicon: HICON) -> Option<String> {
+fn hash_bytes(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for chunk in data.chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        hash ^= u64::from_le_bytes(word);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn png_of(rgba: &[u8]) -> Option<String> {
+    let img = image::RgbaImage::from_raw(32, 32, rgba.to_vec())?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(out)
+    ))
+}
+
+/// Draws an icon into 32x32 RGBA pixels. The icon is drawn once on black
+/// and once on white; comparing the two gives the transparency of every
+/// pixel whatever kind of icon it is (alpha channel or old-style mask).
+unsafe fn icon_pixels(hicon: HICON) -> Option<Vec<u8>> {
     const N: i32 = 32;
     let count = (N * N) as usize;
     let hdc = CreateCompatibleDC(None);
@@ -201,18 +230,7 @@ unsafe fn icon_png(hicon: HICON) -> Option<String> {
         rgba[i * 4 + 2] = un(b[0]);
         rgba[i * 4 + 3] = a as u8;
     }
-    if !any {
-        return None;
-    }
-    let img = image::RgbaImage::from_raw(N as u32, N as u32, rgba)?;
-    let mut out = Vec::new();
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
-        .ok()?;
-    Some(format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(out)
-    ))
+    any.then_some(rgba)
 }
 
 /// Records what one Shell_NotifyIcon call says. Returns true if the icon
@@ -261,6 +279,8 @@ unsafe fn record(data: &[u8]) -> bool {
                         tip: String::new(),
                         version: 0,
                         hidden: false,
+                        rgba: None,
+                        rgba_hash: 0,
                         png: None,
                     });
                     list.len() - 1
@@ -291,8 +311,15 @@ unsafe fn record(data: &[u8]) -> bool {
                 // returns, so the picture is taken now.
                 let handle = u32_at(data, OFF_HICON).unwrap_or(0) as isize;
                 if handle != 0 {
-                    if let Some(png) = icon_png(HICON(handle as *mut c_void)) {
-                        icon.png = Some(png);
+                    // Some programs resend the same icon many times a
+                    // second; only a changed picture is kept.
+                    if let Some(rgba) = icon_pixels(HICON(handle as *mut c_void)) {
+                        let hash = hash_bytes(&rgba);
+                        if hash != icon.rgba_hash {
+                            icon.rgba_hash = hash;
+                            icon.rgba = Some(rgba);
+                            icon.png = None;
+                        }
                     }
                 }
             }
@@ -333,6 +360,13 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 Some(v) => LRESULT(v),
                 None => LRESULT(known as isize),
             }
+        }
+        // Windows tells shell-hook windows about new, closed, renamed and
+        // activated top-level windows: exactly what the dock's app list
+        // needs, and far cheaper than watching every object on the system.
+        m if m != 0 && m == SHELL_HOOK.load(Ordering::SeqCst) => {
+            crate::dock::wake();
+            LRESULT(0)
         }
         WM_TIMER => {
             stay_in_front(hwnd);
@@ -403,6 +437,11 @@ pub fn run() {
         stay_in_front(hwnd);
         SetTimer(Some(hwnd), 1, 2000, None);
 
+        SHELL_HOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::SeqCst);
+        if !RegisterShellHookWindow(hwnd).as_bool() {
+            util::log("tray host: no shell hook; the app list updates by polling only");
+        }
+
         // Ask every running program to announce its tray icon again, as
         // they do when Explorer restarts. That is how icons that existed
         // before GlassBar started reach us.
@@ -432,7 +471,14 @@ fn key_of(icon: &Icon) -> String {
 
 /// The tray icons as the dock's list shows them.
 pub fn list() -> Vec<TrayApp> {
-    let mut out: Vec<TrayApp> = icons()
+    let mut all = icons();
+    // The PNGs are made here, when someone looks, not on every update.
+    for icon in all.iter_mut() {
+        if icon.png.is_none() {
+            icon.png = icon.rgba.as_deref().and_then(png_of);
+        }
+    }
+    let mut out: Vec<TrayApp> = all
         .iter()
         .filter(|i| !i.hidden && i.callback != 0)
         .filter(|i| unsafe { IsWindow(Some(HWND(i.hwnd as *mut c_void))).as_bool() })

@@ -494,6 +494,8 @@
     panel.hidden = false;
     panel.style.animation = wasOpen ? 'none' : '';
     panel.scrollTop = scroll;
+    // Ask to be told about clicks elsewhere, for as long as this is open.
+    if (!wasOpen) invoke('watch_outside', { on: true });
     placeAbove(panel, target);
     pulse(260);
     // The close timer belongs to the pointer, not to this function: a
@@ -513,6 +515,7 @@
     panelKind = null;
     if (panel.hidden) return;
     panel.hidden = true;
+    invoke('watch_outside', { on: false });
     syncRegions();
   }
 
@@ -1141,7 +1144,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.6.2' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.6.3' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [

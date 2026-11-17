@@ -41,6 +41,8 @@ const HIDDEN: u8 = 2;
 static MODE: AtomicU8 = AtomicU8::new(UNTOUCHED);
 /// Set by `restore()`: from then on this process leaves the taskbar alone.
 static FINISHED: AtomicBool = AtomicBool::new(false);
+/// How many times `ensure()` has run.
+static CHECKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Serialises everything below, so a restore cannot interleave with a
 /// half-finished hide on another thread.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -190,7 +192,11 @@ pub fn ensure() {
         let _ = std::fs::write(state_path(), format!("{{\"autohide_was_on\":{}}}", was));
         util::log(format!("taskbar: saved original state, autohide_was_on={}", was));
     }
-    if !autohide_on() {
+    // Asking Explorer for its auto-hide state is a round trip to another
+    // process; this runs every few seconds, so ask only every fifth time
+    // (and always on the first, when the state was just saved).
+    let first = CHECKS.fetch_add(1, Ordering::SeqCst) == 0;
+    if (first || CHECKS.load(Ordering::SeqCst) % 5 == 0) && !autohide_on() {
         set_autohide(h, true);
     }
     let hide = m == HIDDEN && !peeking();

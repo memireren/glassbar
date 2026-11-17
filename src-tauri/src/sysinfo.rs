@@ -107,6 +107,11 @@ fn ft(f: FILETIME) -> u64 {
 #[derive(Default)]
 pub struct Sampler {
     prev: Option<(u64, u64, u64)>,
+    /// The speaker's volume control, kept between samples: looking it up
+    /// costs several calls into the audio service.
+    speaker: Option<IAudioEndpointVolume>,
+    samples: u32,
+    net: (String, u32),
 }
 
 impl Sampler {
@@ -160,8 +165,25 @@ impl Sampler {
             && ps.BatteryFlag != 255
             && ps.BatteryLifePercent <= 100;
 
-        let vol = volume();
-        let (net, net_bars) = network();
+        // Look the speaker up again now and then (the default device can
+        // change), and whenever reading it failed.
+        if self.speaker.is_none() || self.samples % 30 == 0 {
+            self.speaker = endpoint();
+        }
+        let vol = self.speaker.as_ref().and_then(|ep| unsafe {
+            let level = ep.GetMasterVolumeLevelScalar().ok()?;
+            let muted = ep.GetMute().map(|m| m.as_bool()).unwrap_or(false);
+            Some(((level * 100.0).round() as i32, muted))
+        });
+        if vol.is_none() {
+            self.speaker = None;
+        }
+        // The network state changes rarely: every third sample is plenty.
+        if self.samples % 3 == 0 {
+            self.net = network();
+        }
+        self.samples = self.samples.wrapping_add(1);
+        let (net, net_bars) = self.net.clone();
 
         SysStats {
             cpu,
