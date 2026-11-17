@@ -9,7 +9,7 @@ Windows 11 için cam görünümlü, kendi yazdığımız görev çubuğu (dock).
 - Sol tık: pencereye geç, zaten öndeyse küçült. Birden fazla pencere varsa liste açar.
 - Orta tık veya Shift + tık: uygulamadan yeni pencere açar.
 - Sağ tık (ikon): pencere listesi, yeni pencere, kapat.
-- Sağdaki yukarı ok Windows'un kendi "gizli simgeler" penceresini açar; simgelerin sol ve sağ tıkları Windows'taki gibi çalışır. Pencere açıkken Windows görev çubuğu geçici olarak görünür. İstersen ayarlardan dock'un kendi listesine (isimli ya da yalnızca simge) geçebilirsin; o liste yalnızca uygulamayı öne getirmeyi dener.
+- Sağdaki yukarı ok gizli simgeleri (simge alanındaki uygulamaları) listeler. Sol tık uygulamanın kendi tepkisini verir (çoğunda pencereyi açar), çift tık ve sağ tık da uygulamaya iletilir; sağ tık uygulamanın kendi menüsünü açar. Liste ayarlardan "yalnızca simgeler" görünümüne alınabilir.
 - Uygulamalar dock'a sığmayınca son ikonun sağında "…" düğmesi belirir; sığmayanlar yukarı açılan listede durur.
 - Sağ tık (dock'un boş yeri): kısa menü (Görev Yöneticisi, masaüstünü göster, GlassBar ayarları, kapat). Ayarlar ayrı bir pencerede açılır.
 - Arka plan uygulamaları listesi ayarlardan "yalnızca simgeler" görünümüne alınabilir.
@@ -183,7 +183,8 @@ etiket gönderilir ──> GitHub derler ──> Releases'e kurulum dosyası kon
 | `ui/glass.js` | Camı çizen WebGL shader (bulanıklık, kenar bükülmesi, parlama) |
 | `ui/options.js` | Görünüm seçenekleri ve varsayılanları (dock ve ayarlar penceresi ortak kullanır) |
 | `ui/settings.html`, `ui/settings.js` | Ayarlar penceresi |
-| `src-tauri/src/tray.rs` | Arka planda çalışan uygulamalar listesi |
+| `src-tauri/src/tray_host.rs` | Gerçek simge alanı simgelerini alır ve tıklamaları uygulamalara iletir |
+| `src-tauri/src/tray.rs` | Simge alanı için yedek liste (kayıt defterinden) |
 | `src-tauri/src/wallpaper.rs` | Canlı yakalama yokken kullanılan bulanık duvar kağıdı |
 | `src-tauri/src/claude.rs` | Claude Code token sayacı |
 | `scripts/publish-version.sh` | Güncelleme bildirimi için sürüm numarasını yayınlar |

@@ -46,7 +46,7 @@ use crate::claude::{self, ClaudeStats};
 use crate::settings::{self, Settings};
 use crate::sysinfo::Sampler;
 use crate::winlist::{AppEntry, Tracker};
-use crate::{guard, icons, shell, taskbar, tray, util, wallpaper, winlist};
+use crate::{guard, icons, shell, taskbar, tray, tray_host, util, wallpaper, winlist};
 
 /// The dock is 44 logical pixels tall at normal size, on a 4 px gap. The
 /// screen strip reserved for it is exactly gap + dock, nothing above, so a
@@ -829,6 +829,8 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     std::thread::spawn(hook_thread);
     let s2 = s.clone();
     std::thread::spawn(move || slow_thread(s2));
+    // Receives the real tray icons (see tray_host.rs).
+    std::thread::spawn(tray_host::run);
     let s3 = s.clone();
     std::thread::spawn(move || claude_thread(s3));
 
@@ -926,10 +928,16 @@ pub fn get_claude() -> Option<ClaudeStats> {
     shared().and_then(|s| s.claude.lock().unwrap().clone())
 }
 
-/// Background apps for the "hidden icons" list: running programs that
-/// have a tray icon and no window in the dock.
+/// The "hidden icons" list: the real tray icons, received by tray_host.
+/// If none have arrived (the host could not start), falls back to the
+/// list Windows keeps in the registry, whose entries can only be
+/// relaunched.
 #[tauri::command(async)]
 pub fn get_tray() -> Vec<tray::TrayApp> {
+    let live = tray_host::list();
+    if !live.is_empty() {
+        return live;
+    }
     let Some(s) = shared() else { return Vec::new() };
     let shown: HashSet<String> = s
         .snapshot
@@ -942,6 +950,13 @@ pub fn get_tray() -> Vec<tray::TrayApp> {
     let apps = tray::list(&shown);
     *s.tray_ids.lock().unwrap() = apps.iter().map(|a| a.id.clone()).collect();
     apps
+}
+
+/// Passes a click on a tray icon to the program that owns it. `kind` is
+/// "left", "double" or "right" (which opens the program's own menu).
+#[tauri::command]
+pub fn tray_click(id: String, kind: String) {
+    tray_host::click(&id, &kind);
 }
 
 /// Starts a background app again, which brings its window up. Only
@@ -962,27 +977,6 @@ pub fn launch_tray(id: String) {
 pub fn tray_peek() {
     taskbar::peek(12);
     shell::action("tray");
-    wake();
-}
-
-/// Opens Windows' own "hidden icons" flyout. Its icons are the real ones,
-/// so clicking and right-clicking them works as on the Windows taskbar.
-///
-/// The flyout belongs to the real taskbar, which is therefore shown for a
-/// few seconds (and for as long as the flyout stays open).
-#[tauri::command(async)]
-pub fn tray_native() {
-    taskbar::peek(5);
-    shell::action("tray"); // Win+B: focus the tray's arrow
-    std::thread::sleep(Duration::from_millis(250));
-    // Press Enter only if focus really went to the taskbar; otherwise the
-    // key would land in whatever app the user is working in.
-    let on_taskbar = unsafe { winlist::class_name(GetForegroundWindow()) == "Shell_TrayWnd" };
-    if on_taskbar {
-        shell::action("enter");
-    } else {
-        util::log("tray: the taskbar did not take focus; flyout not opened");
-    }
     wake();
 }
 
@@ -1083,7 +1077,7 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
             ("reserve_space", serde_json::Value::Bool(v)) => st.reserve_space = *v,
             ("live_glass", serde_json::Value::Bool(v)) => st.live_glass = *v,
             ("tray_style", serde_json::Value::String(v)) => st.tray_style = v.clone(),
-            ("tray_mode", serde_json::Value::String(v)) => st.tray_mode = v.clone(),
+            ("tray_view", serde_json::Value::String(v)) => st.tray_view = v.clone(),
             // Forget every look-and-feel option: back to the defaults.
             ("ui_reset", _) => st.ui.clear(),
             // Look-and-feel options are stored as given; only simple, small

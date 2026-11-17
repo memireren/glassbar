@@ -40,6 +40,10 @@ pub struct TrayApp {
     pub name: String,
     /// The tray icon as a data URL, or the program's own icon.
     pub icon: Option<String>,
+    /// True for a real tray icon (from tray_host): clicks can be passed on
+    /// to the program. False for an entry from the registry fallback
+    /// below, which can only be relaunched.
+    pub live: bool,
 }
 
 unsafe fn reg_string(key: HKEY, sub: PCWSTR, value: PCWSTR) -> Option<String> {
@@ -208,6 +212,7 @@ pub fn list(shown: &HashSet<String>) -> Vec<TrayApp> {
                 id,
                 name: tooltip.unwrap_or(stem),
                 icon,
+                live: false,
             });
         }
         let _ = RegCloseKey(root);

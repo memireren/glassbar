@@ -19,6 +19,7 @@ mod shell;
 mod sysinfo;
 mod taskbar;
 mod tray;
+mod tray_host;
 mod util;
 mod wallpaper;
 mod winlist;
@@ -75,7 +76,7 @@ fn main() {
             dock::get_tray,
             dock::launch_tray,
             dock::tray_peek,
-            dock::tray_native,
+            dock::tray_click,
             dock::activate,
             dock::close_window,
             dock::launch,

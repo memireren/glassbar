@@ -27,7 +27,7 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible, ShowWindowAsync, SW_HIDE,
+    FindWindowExW, GetWindowRect, IsWindowVisible, ShowWindowAsync, SW_HIDE,
     SW_SHOWNOACTIVATE,
 };
 
@@ -64,12 +64,45 @@ pub fn state_path() -> PathBuf {
     util::data_dir().join("taskbar_state.json")
 }
 
-fn tray() -> Option<HWND> {
+/// Explorer's taskbar window. GlassBar has a window of the same class
+/// (see tray_host.rs), which must never be mistaken for it: not by this
+/// process, and not by a `--restore` or watchdog process either, which
+/// cannot know that window's handle. So any "Shell_TrayWnd" that belongs
+/// to a program with the same file name as ours is skipped.
+pub fn real_tray() -> Option<HWND> {
+    let own_host = crate::tray_host::host_window();
+    let own_file = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_lowercase()));
+    let mut after: Option<HWND> = None;
     unsafe {
-        FindWindowW(w!("Shell_TrayWnd"), None)
-            .ok()
-            .filter(|h| !h.0.is_null())
+        for _ in 0..8 {
+            let h = FindWindowExW(None, after, w!("Shell_TrayWnd"), None).ok()?;
+            if h.0.is_null() {
+                return None;
+            }
+            after = Some(h);
+            if h.0 as isize == own_host {
+                continue;
+            }
+            let mut pid = 0u32;
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, Some(&mut pid));
+            let file = crate::winlist::process_path(pid).and_then(|p| {
+                std::path::Path::new(&p)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_lowercase())
+            });
+            if file.is_some() && file == own_file {
+                continue;
+            }
+            return Some(h);
+        }
     }
+    None
+}
+
+fn tray() -> Option<HWND> {
+    real_tray()
 }
 
 /// The taskbars Windows puts on the other monitors.

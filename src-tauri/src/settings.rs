@@ -40,6 +40,9 @@ pub struct Settings {
     /// flyout, with working clicks and menus), "list" or "grid" (the
     /// dock's own list of background apps).
     pub tray_mode: String,
+    /// How the dock's hidden-icons list looks: "list" (icon and name) or
+    /// "grid" (icons only, like the Windows tray).
+    pub tray_view: String,
     /// Look-and-feel options that mostly concern the UI (accent colour,
     /// dock size, which buttons to show...). Keys start with "ui_"; see
     /// `DEFAULT_UI` in ui/options.js for the full list and defaults.
@@ -59,6 +62,7 @@ impl Default for Settings {
             autostart_set: false,
             tray_style: "list".into(),
             tray_mode: "windows".into(),
+            tray_view: "list".into(),
             ui: serde_json::Map::new(),
         }
     }

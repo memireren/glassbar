@@ -20,7 +20,7 @@
   let invoke, listen;
   let settings = {
     theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true,
-    show_claude: true, live_glass: true, reserve_space: true, tray_mode: 'windows', ui: {},
+    show_claude: true, live_glass: true, reserve_space: true, tray_view: 'list', ui: {},
   };
   let autostart = false;
   let apps = [];                 // latest list from the backend
@@ -818,11 +818,11 @@
   $('claude').addEventListener('mouseenter', () => showTip($('claude'), claudeTip));
   $('claude').addEventListener('mouseleave', hideTipSoon);
 
-  // ------------------------------------------- background apps (tray)
-  // The dock's version of "show hidden icons": programs that are running
-  // with a tray icon but have no window. Clicking one starts it again,
-  // which brings its window up. Their own right-click menus live in the
-  // real Windows tray, which the last row reveals for a few seconds.
+  // ---------------------------------------------- hidden icons (tray)
+  // The dock's version of "show hidden icons". The backend receives the
+  // real tray icons (tray_host.rs), so a click here is passed on to the
+  // program exactly as Windows would: left click does whatever the
+  // program does for it, right click opens the program's own menu.
 
   async function openTrayPanel() {
     panelApp = null;
@@ -834,12 +834,12 @@
       invoke('log_js', { msg: `tray list failed: ${e}` });
     }
     if (panelKind !== 'tray') return; // closed or replaced while loading
-    const grid = settings.tray_mode === 'grid' && list.length > 0;
+    const grid = settings.tray_view === 'grid' && list.length > 0;
     openPanel($('tray'), (p) => {
-      const title = 'Arka planda çalışanlar';
+      const title = 'Gizli simgeler';
       const head = h('div', 'mh', title);
       p.appendChild(head);
-      if (!list.length) p.appendChild(h('div', 'note', 'Şu an arka planda simgesi olan bir uygulama yok.'));
+      if (!list.length) p.appendChild(h('div', 'note', 'Şu an simge alanında bir uygulama yok.'));
       // Icons only, like the Windows tray: the name of the icon under the
       // pointer is shown in the heading instead of next to each icon.
       const box = grid ? h('div', 'tray-grid') : p;
@@ -866,31 +866,29 @@
         }
         row.append(ico);
         if (!grid) row.append(h('span', 'label', app.name));
-        row.addEventListener('click', () => {
+
+        // `live` entries are real tray icons. The others come from a
+        // fallback list and can only be started again.
+        const send = (kind) => {
           closePanel();
-          invoke('launch_tray', { id: app.id });
+          if (app.live) invoke('tray_click', { id: app.id, kind });
+          else if (kind !== 'right') invoke('launch_tray', { id: app.id });
+        };
+        row.addEventListener('click', () => send('left'));
+        row.addEventListener('dblclick', () => send('double'));
+        row.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          send('right');
         });
         box.appendChild(row);
       }
-      p.appendChild(h('div', 'msep'));
-      p.appendChild(item('Windows simge alanını göster', () => {
-        closePanel();
-        invoke('tray_peek');
-      }));
     });
   }
   $('tray').addEventListener('click', () => {
     hideTip();
-    // By default the arrow opens Windows' own flyout: its icons are the
-    // real ones, so their clicks and right-click menus work. The dock's
-    // own lists are kept as an option.
-    if (settings.tray_mode === 'list' || settings.tray_mode === 'grid') {
-      if (panelKind === 'tray') closePanel();
-      else openTrayPanel();
-    } else {
-      closePanel();
-      invoke('tray_native');
-    }
+    if (panelKind === 'tray') closePanel();
+    else openTrayPanel();
   });
   $('tray').addEventListener('mouseenter', () => showTip($('tray'), () => 'Gizli simgeler'));
   $('tray').addEventListener('mouseleave', hideTipSoon);
@@ -1081,13 +1079,13 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.5.2' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.6.0' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [
-          { id: 'c:\\discord.exe', name: 'Discord', icon: iconFor('D', '#5865f2') },
-          { id: 'c:\\steam.exe', name: 'Steam', icon: iconFor('S', '#1b2838') },
-          { id: 'c:\\onedrive.exe', name: 'OneDrive - Kişisel', icon: null },
+          { id: '1a:1', name: 'Discord', icon: iconFor('D', '#5865f2'), live: true },
+          { id: '2b:1', name: 'Steam', icon: iconFor('S', '#1b2838'), live: true },
+          { id: '3c:1', name: 'OneDrive - Kişisel', icon: null, live: true },
         ];
         case 'get_state': return list;
         case 'get_icon': return icons[args.key] || null;
