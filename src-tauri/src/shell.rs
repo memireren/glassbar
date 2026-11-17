@@ -5,7 +5,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_SHIFT, VK_TAB,
+    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -52,6 +52,7 @@ pub fn action(name: &str) {
         "taskmgr" => chord(&[VK_CONTROL, VK_SHIFT, VK_ESCAPE]),
         // Moves keyboard focus to the Windows tray ("show hidden icons").
         "tray" => chord(&[VK_LWIN, VIRTUAL_KEY(b'B' as u16)]),
+        "enter" => chord(&[VK_RETURN]),
         other => util::log(format!("shell: unknown action {:?}", other)),
     }
 }

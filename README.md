@@ -9,7 +9,7 @@ Windows 11 için cam görünümlü, kendi yazdığımız görev çubuğu (dock).
 - Sol tık: pencereye geç, zaten öndeyse küçült. Birden fazla pencere varsa liste açar.
 - Orta tık veya Shift + tık: uygulamadan yeni pencere açar.
 - Sağ tık (ikon): pencere listesi, yeni pencere, kapat.
-- Sağdaki yukarı ok, arka planda çalışan (simge alanında duran) uygulamaları listeler; tıklayınca uygulamanın penceresi açılır. Listenin altındaki satır, simgelerin kendi sağ tık menüleri için Windows simge alanını birkaç saniyeliğine gösterir.
+- Sağdaki yukarı ok Windows'un kendi "gizli simgeler" penceresini açar; simgelerin sol ve sağ tıkları Windows'taki gibi çalışır. Pencere açıkken Windows görev çubuğu geçici olarak görünür. İstersen ayarlardan dock'un kendi listesine (isimli ya da yalnızca simge) geçebilirsin; o liste yalnızca uygulamayı öne getirmeyi dener.
 - Uygulamalar dock'a sığmayınca son ikonun sağında "…" düğmesi belirir; sığmayanlar yukarı açılan listede durur.
 - Sağ tık (dock'un boş yeri): kısa menü (Görev Yöneticisi, masaüstünü göster, GlassBar ayarları, kapat). Ayarlar ayrı bir pencerede açılır.
 - Arka plan uygulamaları listesi ayarlardan "yalnızca simgeler" görünümüne alınabilir.
@@ -77,7 +77,7 @@ Günlük dosyası: `%APPDATA%\com.glassbar.dock\glassbar.log`. Bir şey çalış
 
 ## Bilinen sınırlar
 
-- **Canlı cam açıkken dock ekran görüntülerinde ve ekran kayıtlarında görünmez.** Cam, ekranı sürekli yakalayarak çalışır; dock kendi görüntüsünü yakalamasın diye yakalamadan gizlenir. Ekran görüntüsünde dock'u görmek için ayarlardan "Canlı cam"ı kapat (o zaman cam yalnızca duvar kağıdını gösterir).
+- **Ekran görüntüleri:** canlı cam, kendi görüntüsünü yakalamamak için dock'u ekran yakalamadan gizler. PrtSc ya da Win+Shift+S tuşlarına basıldığında ve Ekran Alıntısı Aracı, ShareX gibi bir araç öndeyken bu gizleme geçici olarak kaldırılır, yani dock ekran görüntüsünde çıkar (cam o sırada son görüntüsünde durur). Başka yollarla başlatılan kayıtlarda (OBS, Teams ekran paylaşımı) dock görünmez; görünmesi için "Canlı cam"ı kapat.
 - Canlı cam, ekranda bir şey hareket ettiği sürece biraz işlemci kullanır; ekran durgunken hiç çalışmaz. Windows 11 gerektirir; başlatılamazsa cam duvar kağıdına döner.
 - "Tamamen gizli" modda Windows'un bildirim alanı simgelerine (saat yanındaki küçük simgeler) ulaşılamaz. "Kenarda çıksın" modunda fare ekranın altına gelince Windows görev çubuğu çıkar.
 - Dock yalnızca ana ekranda görünür.

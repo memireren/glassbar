@@ -126,7 +126,7 @@ fn window_title(h: HWND) -> String {
 
 /// Cloaked windows exist but are not shown: other virtual desktops,
 /// suspended Store apps and so on.
-fn is_cloaked(h: HWND) -> bool {
+pub fn is_cloaked(h: HWND) -> bool {
     let mut v: u32 = 0;
     unsafe {
         DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut _ as *mut c_void, 4).is_ok()

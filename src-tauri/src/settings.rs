@@ -36,6 +36,10 @@ pub struct Settings {
     /// How the background-apps list looks: "list" (icon and name) or
     /// "grid" (icons only, like the Windows tray).
     pub tray_style: String,
+    /// What the "hidden icons" arrow opens: "windows" (Windows' own
+    /// flyout, with working clicks and menus), "list" or "grid" (the
+    /// dock's own list of background apps).
+    pub tray_mode: String,
     /// Look-and-feel options that mostly concern the UI (accent colour,
     /// dock size, which buttons to show...). Keys start with "ui_"; see
     /// `DEFAULT_UI` in ui/options.js for the full list and defaults.
@@ -54,6 +58,7 @@ impl Default for Settings {
             live_glass: true,
             autostart_set: false,
             tray_style: "list".into(),
+            tray_mode: "windows".into(),
             ui: serde_json::Map::new(),
         }
     }

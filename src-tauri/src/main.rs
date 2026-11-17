@@ -75,6 +75,7 @@ fn main() {
             dock::get_tray,
             dock::launch_tray,
             dock::tray_peek,
+            dock::tray_native,
             dock::activate,
             dock::close_window,
             dock::launch,

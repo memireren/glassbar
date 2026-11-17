@@ -22,7 +22,7 @@
 //! itself and feed back. The side effect: while live glass is on, the dock
 //! does not appear in screenshots or screen recordings.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,26 @@ struct State {
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
+
+/// Frames are ignored until this moment (milliseconds since the first
+/// call). Used while the dock is temporarily visible to screen capture,
+/// so that the glass never takes a picture of the dock itself.
+static PAUSED_UNTIL: AtomicU64 = AtomicU64::new(0);
+static CLOCK: OnceLock<Instant> = OnceLock::new();
+
+fn clock_ms() -> u64 {
+    CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Stops looking at frames until `resume_in` is called.
+pub fn pause() {
+    PAUSED_UNTIL.store(u64::MAX, Ordering::SeqCst);
+}
+
+/// Starts looking at frames again after `delay_ms`.
+pub fn resume_in(delay_ms: u64) {
+    PAUSED_UNTIL.store(clock_ms() + delay_ms, Ordering::SeqCst);
+}
 
 pub fn init(notify: impl Fn(u32) + Send + Sync + 'static) {
     let _ = STATE.set(State {
@@ -252,6 +272,9 @@ impl GraphicsCaptureApiHandler for Handler {
         // Errors are logged, never returned: returning one would end the
         // capture for good.
         let Some(state) = STATE.get() else { return Ok(()) };
+        if clock_ms() < PAUSED_UNTIL.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let gap = Duration::from_millis(state.interval_ms.load(Ordering::SeqCst) as u64);
         // The very first frame is always taken; later ones are spaced out.
         if !self.first && self.last_frame.elapsed() + Duration::from_millis(4) < gap {

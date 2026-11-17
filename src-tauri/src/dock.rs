@@ -7,7 +7,7 @@
 //! clicks anywhere else go straight through to whatever is underneath.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SNAPSHOT};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, SHAppBarMessage, SetWindowSubclass, ABE_BOTTOM, ABM_NEW, ABM_REMOVE,
@@ -34,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
@@ -117,6 +118,10 @@ pub struct Shared {
     /// The UI has loaded and asked to be shown.
     ready: AtomicBool,
     cleaned: AtomicBool,
+    /// Whether the dock is currently hidden from screen capture, and
+    /// whether that has been applied at least once.
+    excluded: AtomicBool,
+    exclusion_set: AtomicBool,
     /// The dock's strip is registered with Windows as reserved space.
     appbar_registered: AtomicBool,
     /// Screen size or scaling may have changed: re-check the layout now.
@@ -281,11 +286,46 @@ fn apply_regions(s: &Shared, rects: &[RectIn]) {
     }
 }
 
-/// Hides the dock from screen capture (or shows it again). Needed for the
-/// live glass: without it the dock would capture its own picture. Must run
-/// on the window's own thread.
+/// While the clock is before this (unix milliseconds) the user is taking
+/// a screenshot: the dock is made visible to screen capture and the live
+/// glass stops looking at the screen.
+static SHOT_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn screenshot_mode() -> bool {
+    unix_ms() < SHOT_UNTIL.load(Ordering::SeqCst)
+}
+
+/// Enters (or prolongs) screenshot mode for `ms` milliseconds. Called the
+/// instant a screenshot key goes down, so it does the urgent part itself:
+/// the glass stops capturing and the dock becomes capturable right away.
+fn begin_screenshot(ms: u64) {
+    let until = unix_ms() + ms;
+    if until > SHOT_UNTIL.load(Ordering::SeqCst) {
+        SHOT_UNTIL.store(until, Ordering::SeqCst);
+    }
+    if let Some(s) = SHARED.get() {
+        backdrop::pause();
+        set_capture_exclusion(s);
+    }
+    wake();
+}
+
+/// Hides the dock from screen capture, or shows it again. The live glass
+/// needs it hidden (otherwise the dock would capture its own picture), so
+/// it is hidden exactly while live glass is on and no screenshot is being
+/// taken.
 fn set_capture_exclusion(s: &Shared) {
-    let on = s.settings.lock().unwrap().live_glass;
+    let on = s.settings.lock().unwrap().live_glass && !screenshot_mode();
+    if s.excluded.swap(on, Ordering::SeqCst) == on && s.exclusion_set.swap(true, Ordering::SeqCst) {
+        return; // already in that state
+    }
     unsafe {
         let res = SetWindowDisplayAffinity(
             HWND(s.hwnd as _),
@@ -295,6 +335,57 @@ fn set_capture_exclusion(s: &Shared) {
             util::log(format!("capture exclusion ({}) failed: {}", on, e));
         }
     }
+    if on {
+        // Give Windows a moment to apply it before the glass looks again.
+        backdrop::resume_in(250);
+    } else {
+        backdrop::pause();
+    }
+}
+
+/// True while a screenshot tool has focus.
+fn capture_tool_in_front() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut pid));
+        let Some(path) = winlist::process_path(pid) else { return false };
+        let file = path.rsplit('\\').next().unwrap_or("").to_lowercase();
+        matches!(
+            file.as_str(),
+            "snippingtool.exe" | "screenclippinghost.exe" | "screensketch.exe" | "sharex.exe"
+                | "greenshot.exe" | "lightshot.exe" | "picpick.exe"
+        )
+    }
+}
+
+/// True while Windows' own "hidden icons" flyout is open.
+fn tray_flyout_open() -> bool {
+    unsafe {
+        match FindWindowW(windows::core::w!("TopLevelWindowForOverflowXamlIsland"), None) {
+            Ok(h) if !h.0.is_null() => IsWindowVisible(h).as_bool() && !winlist::is_cloaked(h),
+            _ => false,
+        }
+    }
+}
+
+/// Sees every key press system-wide, only to notice the screenshot keys
+/// (PrtSc, and Win+Shift+S) the moment they go down.
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
+        let key = (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode;
+        let down = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+        let snip = key == b'S' as u32
+            && (down(VK_LWIN.0) || down(VK_RWIN.0))
+            && down(VK_SHIFT.0);
+        if key == VK_SNAPSHOT.0 as u32 || snip {
+            begin_screenshot(12_000);
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
 }
 
 /// Starts or stops the live capture so that it runs exactly while the
@@ -440,7 +531,10 @@ fn hook_thread() {
                 util::log(format!("hook: failed for events {:#x}-{:#x}", min, max));
             }
         }
-        // Event hooks are delivered through this thread's message loop.
+        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0).is_err() {
+            util::log("hook: no keyboard hook; the dock will be missing from PrtSc screenshots");
+        }
+        // Both kinds of hook are delivered through this thread's message loop.
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -515,6 +609,16 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
             }
         }
 
+        // A screenshot tool in front keeps screenshot mode alive; when the
+        // mode runs out, the dock is hidden from capture again.
+        if capture_tool_in_front() {
+            begin_screenshot(3_000);
+        }
+        set_capture_exclusion(&s);
+        // Keep the real taskbar up while its hidden-icons flyout is open.
+        if tray_flyout_open() {
+            taskbar::peek(2);
+        }
         sync_backdrop(&s, &mut backdrop_retry);
 
         let built = tracker.build(own, s.last_active.load(Ordering::SeqCst));
@@ -647,6 +751,8 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         own_pid: unsafe { GetCurrentProcessId() },
         ready: AtomicBool::new(false),
         cleaned: AtomicBool::new(false),
+        excluded: AtomicBool::new(false),
+        exclusion_set: AtomicBool::new(false),
         appbar_registered: AtomicBool::new(false),
         geometry_dirty: AtomicBool::new(false),
         hidden_for_fullscreen: AtomicBool::new(false),
@@ -859,6 +965,27 @@ pub fn tray_peek() {
     wake();
 }
 
+/// Opens Windows' own "hidden icons" flyout. Its icons are the real ones,
+/// so clicking and right-clicking them works as on the Windows taskbar.
+///
+/// The flyout belongs to the real taskbar, which is therefore shown for a
+/// few seconds (and for as long as the flyout stays open).
+#[tauri::command(async)]
+pub fn tray_native() {
+    taskbar::peek(5);
+    shell::action("tray"); // Win+B: focus the tray's arrow
+    std::thread::sleep(Duration::from_millis(250));
+    // Press Enter only if focus really went to the taskbar; otherwise the
+    // key would land in whatever app the user is working in.
+    let on_taskbar = unsafe { winlist::class_name(GetForegroundWindow()) == "Shell_TrayWnd" };
+    if on_taskbar {
+        shell::action("enter");
+    } else {
+        util::log("tray: the taskbar did not take focus; flyout not opened");
+    }
+    wake();
+}
+
 /// The UI says which part of the dock window it wants a live picture of
 /// (CSS pixels, relative to the window).
 #[tauri::command]
@@ -956,6 +1083,7 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
             ("reserve_space", serde_json::Value::Bool(v)) => st.reserve_space = *v,
             ("live_glass", serde_json::Value::Bool(v)) => st.live_glass = *v,
             ("tray_style", serde_json::Value::String(v)) => st.tray_style = v.clone(),
+            ("tray_mode", serde_json::Value::String(v)) => st.tray_mode = v.clone(),
             // Forget every look-and-feel option: back to the defaults.
             ("ui_reset", _) => st.ui.clear(),
             // Look-and-feel options are stored as given; only simple, small

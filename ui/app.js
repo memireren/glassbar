@@ -20,7 +20,7 @@
   let invoke, listen;
   let settings = {
     theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true,
-    show_claude: true, live_glass: true, reserve_space: true, tray_style: 'list', ui: {},
+    show_claude: true, live_glass: true, reserve_space: true, tray_mode: 'windows', ui: {},
   };
   let autostart = false;
   let apps = [];                 // latest list from the backend
@@ -834,7 +834,7 @@
       invoke('log_js', { msg: `tray list failed: ${e}` });
     }
     if (panelKind !== 'tray') return; // closed or replaced while loading
-    const grid = settings.tray_style === 'grid' && list.length > 0;
+    const grid = settings.tray_mode === 'grid' && list.length > 0;
     openPanel($('tray'), (p) => {
       const title = 'Arka planda çalışanlar';
       const head = h('div', 'mh', title);
@@ -881,10 +881,18 @@
   }
   $('tray').addEventListener('click', () => {
     hideTip();
-    if (panelKind === 'tray') closePanel();
-    else openTrayPanel();
+    // By default the arrow opens Windows' own flyout: its icons are the
+    // real ones, so their clicks and right-click menus work. The dock's
+    // own lists are kept as an option.
+    if (settings.tray_mode === 'list' || settings.tray_mode === 'grid') {
+      if (panelKind === 'tray') closePanel();
+      else openTrayPanel();
+    } else {
+      closePanel();
+      invoke('tray_native');
+    }
   });
-  $('tray').addEventListener('mouseenter', () => showTip($('tray'), () => 'Arka planda çalışanlar'));
+  $('tray').addEventListener('mouseenter', () => showTip($('tray'), () => 'Gizli simgeler'));
   $('tray').addEventListener('mouseleave', hideTipSoon);
 
   // ------------------------------------------------------ update check
@@ -1073,7 +1081,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.5.1' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.5.2' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [
