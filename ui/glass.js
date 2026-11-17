@@ -163,6 +163,9 @@ window.Glass = (() => {
   let mouse = [-1e5, -1e5];
   let queued = false;
   let ok = false;
+  let wired = false;      // context-loss listeners attached
+  let lastWall = null;    // [src, color] of the wallpaper, to restore it
+  let onState = () => {}; // told when the glass starts or stops working
 
   function compile(type, src) {
     const sh = gl.createShader(type);
@@ -218,8 +221,25 @@ window.Glass = (() => {
       gl.disable(gl.BLEND);
       gl.clearColor(0, 0, 0, 0);
 
-      canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); ok = false; });
-      window.addEventListener('resize', requestDraw);
+      if (!wired) {
+        wired = true;
+        // The graphics driver can drop the context (driver update, sleep,
+        // remote desktop). Hand the glass back to CSS meanwhile, and set
+        // everything up again when the context returns.
+        canvas.addEventListener('webglcontextlost', (e) => {
+          e.preventDefault();
+          ok = false;
+          hasLive = false;
+          hasWall = false;
+          onState(false);
+        });
+        canvas.addEventListener('webglcontextrestored', () => {
+          const back = init(canvas);
+          if (back && lastWall) api.setWallpaper(lastWall[0], lastWall[1]);
+          onState(back);
+        });
+        window.addEventListener('resize', requestDraw);
+      }
       ok = true;
       requestDraw();
       return true;
@@ -303,8 +323,10 @@ window.Glass = (() => {
     requestAnimationFrame(draw);
   }
 
-  return {
+  const api = {
     init,
+    // Called with true/false whenever the glass starts or stops working.
+    set onState(fn) { onState = fn; },
     get ok() { return ok; },
 
     // Glass rectangles in CSS px: [{x, y, w, h, r}]
@@ -343,6 +365,7 @@ window.Glass = (() => {
 
     // The blurred wallpaper covering the whole window, or just a colour.
     setWallpaper(src, color) {
+      lastWall = [src, color];
       if (!ok) return;
       const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color || '');
       if (m) flat = [1, 2, 3].map((i) => parseInt(m[i], 16) / 255);
@@ -376,4 +399,5 @@ window.Glass = (() => {
 
     redraw: requestDraw,
   };
+  return api;
 })();

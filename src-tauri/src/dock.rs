@@ -21,9 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGN_OR,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
-};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
@@ -47,7 +45,7 @@ use crate::claude::{self, ClaudeStats};
 use crate::settings::{self, Settings};
 use crate::sysinfo::Sampler;
 use crate::winlist::{AppEntry, Tracker};
-use crate::{icons, shell, taskbar, tray, util, wallpaper, winlist};
+use crate::{guard, icons, shell, taskbar, tray, util, wallpaper, winlist};
 
 /// The dock is 44 logical pixels tall at normal size, on a 4 px gap. The
 /// screen strip reserved for it is exactly gap + dock, nothing above, so a
@@ -408,8 +406,12 @@ unsafe extern "system" fn win_event_proc(
     if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
         return;
     }
-    // Title changes fire for every control; keep top-level windows only.
-    if event == EVENT_OBJECT_NAMECHANGE && GetAncestor(hwnd, GA_ROOT) != hwnd {
+    // These events fire for every control inside every window; only
+    // top-level windows matter. (A window that was just destroyed has no
+    // root any more: let those through.)
+    let _ = event;
+    let root = GetAncestor(hwnd, GA_ROOT);
+    if !root.0.is_null() && root != hwnd {
         return;
     }
     wake();
@@ -517,17 +519,17 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
 
         let built = tracker.build(own, s.last_active.load(Ordering::SeqCst));
         s.last_active.store(built.active, Ordering::SeqCst);
-        {
-            let mut cache = s.icons.lock().unwrap();
-            for (key, src) in &built.icon_sources {
-                if !cache.contains_key(key) {
-                    let icon = icons::png_data_url(src, 64);
-                    if icon.is_none() && !src.is_empty() {
-                        util::log(format!("icons: none for {}", src));
-                    }
-                    cache.insert(key.clone(), icon);
-                }
+        // Reading an icon from the shell can take a while: do it without
+        // holding the cache lock, which the UI thread also needs.
+        for (key, src) in &built.icon_sources {
+            if s.icons.lock().unwrap().contains_key(key) {
+                continue;
             }
+            let icon = icons::png_data_url(src, 64);
+            if icon.is_none() && !src.is_empty() {
+                util::log(format!("icons: none for {}", src));
+            }
+            s.icons.lock().unwrap().insert(key.clone(), icon);
         }
         *s.launch.lock().unwrap() = built.launch;
 
@@ -604,10 +606,6 @@ fn slow_thread(s: Arc<Shared>) {
 /// Adds up Claude Code token use from the local transcripts every 30 s.
 /// Only the lines added since the last pass are read.
 fn claude_thread(s: Arc<Shared>) {
-    unsafe {
-        // The first pass can read a lot of disk; stay out of the way.
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-    }
     let mut scanner = claude::Scanner::default();
     let mut last: Option<ClaudeStats> = None;
     let mut tick = 0u64;
@@ -711,6 +709,15 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // Protection for the taskbar if this process dies, and a way for
+    // `glassbar.exe --restore` to stop it.
+    guard::spawn_watchdog();
+    let quit_app = app.handle().clone();
+    guard::listen_for_quit(move || {
+        cleanup();
+        quit_app.exit(0);
+    });
+
     let s1 = s.clone();
     std::thread::spawn(move || watcher_thread(s1, rx));
     std::thread::spawn(hook_thread);
@@ -738,7 +745,9 @@ pub fn cleanup() {
             }
             taskbar::restore();
         }
-        None => taskbar::restore(),
+        None => {
+            taskbar::restore();
+        }
     }
 }
 
@@ -766,6 +775,9 @@ pub fn ready(app: AppHandle) -> serde_json::Value {
     let mode = s.settings.lock().unwrap().taskbar_mode.clone();
     let s2 = s.clone();
     let _ = app.run_on_main_thread(move || {
+        if s2.cleaned.load(Ordering::SeqCst) {
+            return; // already shutting down
+        }
         let hwnd = HWND(s2.hwnd as _);
         taskbar::apply(&mode);
         layout(&s2); // also reserves the dock's strip now that `ready` is set
@@ -810,7 +822,7 @@ pub fn get_claude() -> Option<ClaudeStats> {
 
 /// Background apps for the "hidden icons" list: running programs that
 /// have a tray icon and no window in the dock.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_tray() -> Vec<tray::TrayApp> {
     let Some(s) = shared() else { return Vec::new() };
     let shown: HashSet<String> = s
@@ -937,12 +949,7 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
         let mut st = s.settings.lock().unwrap();
         match (key.as_str(), &value) {
             ("theme", serde_json::Value::String(v)) => st.theme = v.clone(),
-            ("taskbar_mode", serde_json::Value::String(v)) => {
-                st.taskbar_mode = v.clone();
-                if s.ready.load(Ordering::SeqCst) {
-                    taskbar::apply(v);
-                }
-            }
+            ("taskbar_mode", serde_json::Value::String(v)) => st.taskbar_mode = v.clone(),
             ("show_pinned", serde_json::Value::Bool(v)) => st.show_pinned = *v,
             ("show_stats", serde_json::Value::Bool(v)) => st.show_stats = *v,
             ("show_claude", serde_json::Value::Bool(v)) => st.show_claude = *v,
@@ -969,10 +976,17 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
     }
     // These two change how the window itself behaves; apply them on its
     // own thread, after the settings lock is released.
+    // Applied only now, with the settings lock released: this talks to
+    // Explorer, and must not be able to block other threads meanwhile.
+    if key == "taskbar_mode" && s.ready.load(Ordering::SeqCst) && !s.cleaned.load(Ordering::SeqCst) {
+        let mode = s.settings.lock().unwrap().taskbar_mode.clone();
+        taskbar::apply(&mode);
+    }
     if key == "ui_glass_quality" || key == "ui_reset" {
         // Capture restarts by itself (see sync_backdrop) at the new pace.
+        // Stopping waits for the capture thread, so not on this thread.
         backdrop::set_quality(&s.settings.lock().unwrap().glass_quality());
-        backdrop::stop();
+        std::thread::spawn(backdrop::stop);
     }
     if matches!(key.as_str(), "reserve_space" | "live_glass" | "ui_dock_scale" | "ui_reset") {
         let s2 = s.clone();

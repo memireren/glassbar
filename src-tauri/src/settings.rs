@@ -90,8 +90,13 @@ pub fn load() -> Settings {
 }
 
 pub fn save(s: &Settings) {
+    // Write to a temporary file and rename it over the real one, so a
+    // crash in the middle can never leave a half-written settings file.
     if let Ok(txt) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(path(), txt);
+        let tmp = path().with_extension("json.tmp");
+        if std::fs::write(&tmp, txt).is_ok() {
+            let _ = std::fs::rename(&tmp, path());
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "glassbar"
-version = "0.5.0"
+version = "0.5.1"
 description = "A glass dock that replaces the Windows taskbar"
 edition = "2021"
 
@@ -30,6 +30,7 @@ features = [
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
   "Win32_Storage_FileSystem",
+  "Win32_Storage_Packaging_Appx",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Diagnostics_ToolHelp",

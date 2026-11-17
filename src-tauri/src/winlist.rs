@@ -18,6 +18,7 @@ use windows::Win32::Foundation::{POINT, PROPERTYKEY};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -29,7 +30,7 @@ use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    IsWindowVisible, IsZoomed, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
 
@@ -148,6 +149,12 @@ fn is_app_window(h: HWND, own_pid: u32) -> bool {
         if !IsWindowVisible(h).as_bool() {
             return false;
         }
+        // Our own windows first: asking a window for its title sends it a
+        // message, and for our own window that would make this thread wait
+        // on the UI thread.
+        if window_pid(h) == own_pid {
+            return false;
+        }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         let app_window = ex & WS_EX_APPWINDOW.0 != 0;
         if ex & WS_EX_TOOLWINDOW.0 != 0 {
@@ -180,7 +187,7 @@ fn is_app_window(h: HWND, own_pid: u32) -> bool {
         ) {
             return false;
         }
-        window_pid(h) != own_pid
+        true
     }
 }
 
@@ -212,22 +219,53 @@ fn window_aumid(h: HWND) -> Option<String> {
     }
 }
 
-fn identify(h: HWND) -> Ident {
+/// The app id of a packaged (Store / MSIX) program, e.g. Windows Terminal
+/// or the new Notepad. None for ordinary programs.
+fn process_aumid(pid: u32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        let res = GetApplicationUserModelId(handle, &mut len, Some(PWSTR(buf.as_mut_ptr())));
+        let _ = CloseHandle(handle);
+        if res.0 != 0 {
+            return None; // not packaged (or not readable)
+        }
+        Some(util::from_wide(&buf)).filter(|s| !s.is_empty())
+    }
+}
+
+fn packaged_ident(aumid: &str, fallback_name: String) -> Ident {
+    let shell_path = format!("shell:AppsFolder\\{}", aumid);
+    Ident {
+        id: format!("aumid:{}", aumid.to_lowercase()),
+        name: icons::display_name(&shell_path).unwrap_or(fallback_name),
+        launch: shell_path.clone(),
+        icon_src: shell_path,
+    }
+}
+
+/// Works out which app a window belongs to. The second value is false
+/// when the answer is only a stopgap and should be asked again later.
+fn identify(h: HWND) -> (Ident, bool) {
     // Store apps all live in ApplicationFrameHost.exe, so the process path
-    // says nothing. Their window carries the real app id instead.
-    if class_name(h) == "ApplicationFrameWindow" {
+    // says nothing. Their window carries the real app id instead, though
+    // not always from the first moment the window exists.
+    let framed = class_name(h) == "ApplicationFrameWindow";
+    if framed {
         if let Some(aumid) = window_aumid(h) {
-            let shell_path = format!("shell:AppsFolder\\{}", aumid);
-            return Ident {
-                id: format!("aumid:{}", aumid.to_lowercase()),
-                name: window_title(h),
-                launch: shell_path.clone(),
-                icon_src: shell_path,
-            };
+            return (packaged_ident(&aumid, window_title(h)), true);
         }
     }
     let pid = window_pid(h);
-    match process_path(pid) {
+    // Packaged desktop apps are identified by app id too, so that they
+    // match their pinned shortcut (which has no file path to compare).
+    if !framed {
+        if let Some(aumid) = process_aumid(pid) {
+            return (packaged_ident(&aumid, window_title(h)), true);
+        }
+    }
+    let ident = match process_path(pid) {
         Some(path) => Ident {
             id: path.to_lowercase(),
             name: Path::new(&path)
@@ -243,7 +281,8 @@ fn identify(h: HWND) -> Ident {
             launch: String::new(),
             icon_src: String::new(),
         },
-    }
+    };
+    (ident, !framed)
 }
 
 /// True when the focused window covers the whole primary monitor (a game,
@@ -264,6 +303,13 @@ pub fn fullscreen_on_primary(own: HWND) -> bool {
                 | "MultitaskingViewFrame"
                 | "ForegroundStaging"
         ) {
+            return false;
+        }
+        // A maximised window with a title bar also covers the monitor when
+        // no space is reserved for the dock, but it is not fullscreen: the
+        // dock must stay.
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        if IsZoomed(fg).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0 {
             return false;
         }
         let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -350,6 +396,23 @@ fn resolve_lnk(path: &Path) -> Option<String> {
     }
 }
 
+/// The app id stored in a shortcut, if it has one. Packaged apps pinned to
+/// the taskbar are shortcuts with an app id and no file target.
+fn lnk_aumid(path: &Path) -> Option<String> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = windows::core::Interface::cast(&link).ok()?;
+        let wpath = util::wide(&path.to_string_lossy());
+        file.Load(PCWSTR(wpath.as_ptr()), STGM_READ).ok()?;
+        let store: IPropertyStore = windows::core::Interface::cast(&link).ok()?;
+        let value = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let p = PropVariantToStringAlloc(&value).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s.filter(|s| !s.is_empty())
+    }
+}
+
 fn read_pinned(files: &[(PathBuf, Option<SystemTime>)]) -> Vec<Pinned> {
     files
         .iter()
@@ -372,14 +435,18 @@ fn read_pinned(files: &[(PathBuf, Option<SystemTime>)]) -> Vec<Pinned> {
                     );
                 }
             }
-            let id = match &target {
-                Some(t) => t.to_lowercase(),
-                None => format!("lnk:{}", lnk.to_lowercase()),
+            // No file target: a packaged app, known by its app id.
+            let aumid = if target.is_none() { lnk_aumid(path) } else { None };
+            let id = match (&target, &aumid) {
+                (Some(t), _) => t.to_lowercase(),
+                (None, Some(a)) => format!("aumid:{}", a.to_lowercase()),
+                (None, None) => format!("lnk:{}", lnk.to_lowercase()),
             };
             // The icon of the target has no shortcut arrow on it; fall back
             // to the shortcut's own icon when there is no target file.
-            let icon_src = match &target {
-                Some(t) if Path::new(t).is_file() => t.clone(),
+            let icon_src = match (&target, &aumid) {
+                (Some(t), _) if Path::new(t).is_file() => t.clone(),
+                (None, Some(a)) => format!("shell:AppsFolder\\{}", a),
                 _ => lnk.clone(),
             };
             Pinned {
@@ -502,7 +569,16 @@ impl Tracker {
         ordered.sort_by_key(|h| self.win_seq.get(&(h.0 as isize)).copied().unwrap_or(u64::MAX));
         for h in ordered {
             let key = h.0 as isize;
-            let ident = self.ident.entry(key).or_insert_with(|| identify(h)).clone();
+            let ident = match self.ident.get(&key) {
+                Some(known) => known.clone(),
+                None => {
+                    let (ident, stable) = identify(h);
+                    if stable {
+                        self.ident.insert(key, ident.clone());
+                    }
+                    ident
+                }
+            };
             let i = add_app(&ident, false, &mut apps, &mut index);
             if !apps[i].pinned && !self.app_order.contains(&ident.id) {
                 self.app_order.push(ident.id.clone());

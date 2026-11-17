@@ -64,30 +64,43 @@
     const key = rects.map((r) => [r.x, r.y, r.w, r.h].map(Math.round).join(',')).join('|');
     if (key === regionKey) return;
     regionKey = key;
-    invoke('set_regions', { rects });
+    // If the call fails, forget the key so the next check sends it again.
+    invoke('set_regions', { rects }).catch(() => { regionKey = ''; });
   }
 
   // Tells the backend which part of the window the live glass needs a
   // picture of: the shapes plus a margin (the bent rim samples a little
   // outside them). Snapped to a coarse grid so that it changes rarely
   // while the dock animates.
+  // Live pictures are only worth capturing when the shader will draw
+  // them: live glass on, a glass theme, and WebGL working.
+  const liveWanted = () => !!settings.live_glass && settings.theme !== 'midnight' && Glass.ok;
+
   function syncBackdropRect(shapes) {
-    if (!settings.live_glass) return;
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity;
-    for (const s of shapes) {
-      x0 = Math.min(x0, s.x);
-      y0 = Math.min(y0, s.y);
-      x1 = Math.max(x1, s.x + s.w);
+    let rect = { x: 0, y: 0, w: 0, h: 0 }; // empty = "nothing wanted"
+    if (liveWanted()) {
+      const d = shapes[0]; // the dock
+      let x0 = d.x, x1 = d.x + d.w;
+      // Always leave room above the dock for a tooltip, so that showing
+      // one does not move the rectangle (and trigger a new picture).
+      let y0 = d.y - 56;
+      // An open menu extends it; the tooltip never does.
+      if (!panel.hidden) {
+        const p = shapes[shapes.length - 1];
+        x0 = Math.min(x0, p.x);
+        x1 = Math.max(x1, p.x + p.w);
+        y0 = Math.min(y0, p.y);
+      }
+      const margin = 40;
+      x0 = Math.max(0, Math.floor((x0 - margin) / 64) * 64);
+      x1 = Math.min(window.innerWidth, Math.ceil((x1 + margin) / 64) * 64);
+      y0 = Math.max(0, Math.floor((y0 - margin) / 32) * 32);
+      rect = { x: x0, y: y0, w: x1 - x0, h: window.innerHeight - y0 };
     }
-    const margin = 40;
-    x0 = Math.max(0, Math.floor((x0 - margin) / 64) * 64);
-    x1 = Math.min(window.innerWidth, Math.ceil((x1 + margin) / 64) * 64);
-    y0 = Math.max(0, Math.floor((y0 - margin) / 32) * 32);
-    const rect = { x: x0, y: y0, w: x1 - x0, h: window.innerHeight - y0 };
     const key = `${rect.x},${rect.y},${rect.w},${rect.h}`;
     if (key === backdropKey) return;
     backdropKey = key;
-    invoke('set_backdrop_rect', rect);
+    invoke('set_backdrop_rect', rect).catch(() => { backdropKey = ''; });
   }
 
   // Live pictures of the screen behind the dock. The backend announces
@@ -102,6 +115,7 @@
     return null;
   }
   async function pullFrame() {
+    if (!liveWanted()) return;
     if (liveBusy) {
       livePending = true;
       return;
@@ -118,7 +132,7 @@
         if (buf.byteLength < 24 + w * h * 4) continue;
         liveSeq = view.getUint32(0, true);
         const rect = [8, 12, 16, 20].map((at) => view.getFloat32(at, true));
-        if (settings.live_glass) Glass.setLive(w, h, new Uint8Array(buf, 24, w * h * 4), rect);
+        if (liveWanted()) Glass.setLive(w, h, new Uint8Array(buf, 24, w * h * 4), rect);
       } while (livePending);
     } catch (e) {
       invoke('log_js', { msg: `live glass frame failed: ${e}` });
@@ -127,14 +141,20 @@
     }
   }
   // Follow an animation frame by frame for a short while.
+  // Calls while one is running only extend it: there is a single loop.
+  let pulseEnd = 0;
+  let pulsing = false;
   function pulse(ms = 520) {
-    const end = performance.now() + ms;
+    pulseEnd = Math.max(pulseEnd, performance.now() + ms);
+    syncRegions();
+    if (pulsing) return;
+    pulsing = true;
     const step = () => {
-      syncRegions();
-      Glass.redraw();
-      if (performance.now() < end) requestAnimationFrame(step);
+      syncRegions(); // redraws the glass itself when a shape moved
+      if (performance.now() < pulseEnd) requestAnimationFrame(step);
+      else pulsing = false;
     };
-    step();
+    requestAnimationFrame(step);
   }
 
   // -------------------------------------------------------------- icons
@@ -195,7 +215,7 @@
       openAppPanel(el._app, el, true);
     });
     el.addEventListener('mouseenter', () => showTip(el, () => tipText(el._app)));
-    el.addEventListener('mouseleave', hideTip);
+    el.addEventListener('mouseleave', hideTipSoon);
     return el;
   }
 
@@ -242,7 +262,7 @@
   moreBtn.innerHTML = '<svg viewBox="0 0 20 20" width="20" height="20"><circle cx="4.4" cy="10" r="1.7"/><circle cx="10" cy="10" r="1.7"/><circle cx="15.6" cy="10" r="1.7"/></svg><span class="inds"></span>';
   moreBtn.addEventListener('click', () => (panelKind === 'overflow' ? closePanel() : openOverflowPanel()));
   moreBtn.addEventListener('mouseenter', () => showTip(moreBtn, () => `${overflow.length} uygulama daha`));
-  moreBtn.addEventListener('mouseleave', hideTip);
+  moreBtn.addEventListener('mouseleave', hideTipSoon);
 
   // How many app icons fit next to everything else in the dock.
   function appCapacity() {
@@ -250,9 +270,13 @@
     return Math.max(0, Math.floor((window.innerWidth - 16 - others) / cellWidth()));
   }
 
+  // What the overflow list shows; it is rebuilt only when this changes.
+  const overflowSig = () => JSON.stringify(overflow.map((a) => [a.id, tipText(a), a.windows.some((w) => w.active)]));
+  let shownOverflowSig = '';
   function openOverflowPanel() {
     panelApp = null;
     panelKind = 'overflow';
+    shownOverflowSig = overflowSig();
     openPanel(moreBtn, (p) => {
       p.appendChild(h('div', 'mh', 'Diğer uygulamalar'));
       for (const app of overflow) {
@@ -345,14 +369,15 @@
     // If the open panel belongs to an app, keep it in step or close it.
     if (panelApp) {
       const cur = apps.find((a) => a.id === panelApp.id);
-      if (!cur || (!panelActions && cur.windows.length < 2)) closePanel();
+      const present = cur && (shown.includes(cur) || overflow.includes(cur));
+      if (!present || (!panelActions && cur.windows.length < 2)) closePanel();
       else if (JSON.stringify(cur.windows.map((w) => [w.hwnd, w.title, w.active])) !== panelSig) {
         openAppPanel(cur, cells.get(cur.id) || moreBtn, panelActions);
       }
     }
     if (panelKind === 'overflow') {
-      if (overflow.length) openOverflowPanel();
-      else closePanel();
+      if (!overflow.length) closePanel();
+      else if (overflowSig() !== shownOverflowSig) openOverflowPanel();
     }
     // Most updates only change a title or which window has focus. The
     // dock's shape then stays put and one check is enough; following the
@@ -389,26 +414,45 @@
   // ------------------------------------------------------------ tooltip
 
   let tipTimer = 0;
+  let tipHideTimer = 0;
+  let tipTarget = null;
   function showTip(target, textFn) {
     clearTimeout(tipTimer);
+    clearTimeout(tipHideTimer);
     if (!panel.hidden) return;
+    // Moving from one icon to the next: swap the text quickly and without
+    // the entrance animation.
     const wasOpen = !tip.hidden;
     tipTimer = setTimeout(() => {
       const text = textFn();
-      if (!text || !target.isConnected) return;
+      if (!text || !target.isConnected) return hideTip();
+      tipTarget = target;
       tip.textContent = text;
       tip.hidden = false;
-      if (wasOpen) tip.style.animation = 'none';
-      else tip.style.animation = '';
+      tip.style.animation = wasOpen ? 'none' : '';
       placeAbove(tip, target);
-      syncRegions();
+      pulse(180); // follow the tooltip while it slides in
     }, wasOpen ? 60 : 420);
   }
   function hideTip() {
     clearTimeout(tipTimer);
+    clearTimeout(tipHideTimer);
+    tipTarget = null;
     if (tip.hidden) return;
     tip.hidden = true;
     syncRegions();
+  }
+  // On pointer-leave: wait a moment, in case the pointer is only moving
+  // to the neighbouring icon (showTip cancels this).
+  function hideTipSoon() {
+    clearTimeout(tipTimer);
+    clearTimeout(tipHideTimer);
+    tipHideTimer = setTimeout(hideTip, 90);
+  }
+  // A tooltip must not outlive the thing it describes (an app that just
+  // closed gets no pointer-leave).
+  function checkTip() {
+    if (tipTarget && (!tipTarget.isConnected || tipTarget.offsetParent === null)) hideTip();
   }
 
   // Centres `el` above `target`, kept inside the window.
@@ -442,18 +486,29 @@
 
   function openPanel(target, build) {
     hideTip();
-    clearTimeout(closeTimer);
     const wasOpen = !panel.hidden;
+    const scroll = wasOpen ? panel.scrollTop : 0;
     panel.textContent = '';
     panel.className = 'glass pop';
     build(panel);
     panel.hidden = false;
     panel.style.animation = wasOpen ? 'none' : '';
+    panel.scrollTop = scroll;
     placeAbove(panel, target);
     pulse(260);
+    // The close timer belongs to the pointer, not to this function: a
+    // panel that is merely refreshed while the pointer is away must still
+    // close, and one that opens after the pointer left must close too.
+    if (pointerInside) {
+      clearTimeout(closeTimer);
+      closeTimer = 0;
+    } else if (!closeTimer) {
+      scheduleClose();
+    }
   }
   function closePanel() {
     clearTimeout(closeTimer);
+    closeTimer = 0;
     panelApp = null;
     panelKind = null;
     if (panel.hidden) return;
@@ -463,13 +518,21 @@
 
   // The dock never has keyboard focus and cannot see clicks elsewhere, so
   // a panel closes when the pointer has been away from it for a moment.
+  let pointerInside = false; // over the dock or an open panel
   function scheduleClose() {
     clearTimeout(closeTimer);
-    if (!panel.hidden) closeTimer = setTimeout(closePanel, 650);
+    closeTimer = panel.hidden ? 0 : setTimeout(closePanel, 650);
   }
   for (const el of [dock, panel]) {
-    el.addEventListener('mouseenter', () => clearTimeout(closeTimer));
-    el.addEventListener('mouseleave', scheduleClose);
+    el.addEventListener('mouseenter', () => {
+      pointerInside = true;
+      clearTimeout(closeTimer);
+      closeTimer = 0;
+    });
+    el.addEventListener('mouseleave', () => {
+      pointerInside = false;
+      scheduleClose();
+    });
   }
 
   // An app's windows; with `actions`, also "new window" and "close".
@@ -559,7 +622,7 @@
       invoke('shell_action', { name: btn.dataset.action });
     });
     btn.addEventListener('mouseenter', () => showTip(btn, () => btn.dataset.tip));
-    btn.addEventListener('mouseleave', hideTip);
+    btn.addEventListener('mouseleave', hideTipSoon);
   }
 
   let timeFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
@@ -608,13 +671,11 @@
     document.body.dataset.theme = settings.theme;
     Glass.setTheme(settings.theme);
     applyOptions();
-    if (settings.live_glass) {
-      syncBackdropRect([rectOf(dock, 0, dockRadius())]);
-    } else {
-      // Back to the wallpaper picture; ask again from scratch when re-enabled.
-      Glass.clearLive();
-      backdropKey = '';
-    }
+    // The backend restarts its frame numbering whenever capture restarts
+    // (live glass toggled, quality changed): never skip its first frame.
+    liveSeq = 0;
+    if (!liveWanted()) Glass.clearLive(); // back to the wallpaper picture
+    syncRegions(); // also tells the backend whether a live picture is wanted
     $('stats').hidden = !settings.show_stats;
     renderClaude();
     render();
@@ -648,11 +709,18 @@
     timeFmt = new Intl.DateTimeFormat(undefined, clock);
     tick();
 
-    // The dock may have changed size or shape.
-    regionKey = '';
-    layoutKey = '';
-    pulse(300);
+    // Only options that move or reshape the dock need a new layout.
+    const shape = JSON.stringify([scale, opt('ui_radius'), opt('ui_align'), ...Object.values(visible).map(opt),
+      opt('ui_show_date'), opt('ui_clock_seconds'), opt('ui_clock')]);
+    if (shape !== optionsShape) {
+      optionsShape = shape;
+      regionKey = '';
+      layoutKey = '';
+      queueRender();
+      pulse(300);
+    }
   }
+  let optionsShape = '';
 
   // ------------------------------------------------------ Claude usage
   // Token counts come from Claude Code's own transcripts on this PC. The
@@ -748,7 +816,7 @@
 
   $('claude').addEventListener('click', () => (panelKind === 'claude' ? closePanel() : openClaudePanel()));
   $('claude').addEventListener('mouseenter', () => showTip($('claude'), claudeTip));
-  $('claude').addEventListener('mouseleave', hideTip);
+  $('claude').addEventListener('mouseleave', hideTipSoon);
 
   // ------------------------------------------- background apps (tray)
   // The dock's version of "show hidden icons": programs that are running
@@ -817,7 +885,7 @@
     else openTrayPanel();
   });
   $('tray').addEventListener('mouseenter', () => showTip($('tray'), () => 'Arka planda çalışanlar'));
-  $('tray').addEventListener('mouseleave', hideTip);
+  $('tray').addEventListener('mouseleave', hideTipSoon);
 
   // ------------------------------------------------------ update check
   // The source repo is private, so the dock cannot ask GitHub about
@@ -868,7 +936,7 @@
   }
   $('update').addEventListener('click', openReleases);
   $('update').addEventListener('mouseenter', () => showTip($('update'), () => `Yeni sürüm var: ${updateVersion} · indirmek için tıkla`));
-  $('update').addEventListener('mouseleave', hideTip);
+  $('update').addEventListener('mouseleave', hideTipSoon);
 
   // --------------------------------------------------------------- boot
 
@@ -879,6 +947,13 @@
     window.addEventListener('error', (e) => invoke('log_js', { msg: `${e.message} @ ${e.filename}:${e.lineno}` }));
     window.addEventListener('unhandledrejection', (e) => invoke('log_js', { msg: `rejection: ${e.reason}` }));
 
+    // `gl` on <body> switches the CSS wallpaper fallback off; it must be
+    // on only while the shader really is drawing.
+    Glass.onState = (works) => {
+      document.body.classList.toggle('gl', works);
+      backdropKey = '';
+      syncRegions();
+    };
     if (Glass.init($('glass'))) document.body.classList.add('gl');
     // A soft highlight follows the pointer along the glass.
     for (const el of [dock, panel]) {
@@ -914,7 +989,7 @@
     new ResizeObserver(() => syncRegions()).observe(dock);
     new ResizeObserver(queueRender).observe($('widgets'));
     window.addEventListener('resize', queueRender);
-    setInterval(syncRegions, 1000); // safety net
+    setInterval(() => { syncRegions(); checkTip(); }, 1000); // safety net
   }
 
   // --------------------------------------------- browser-only stand-in
@@ -998,7 +1073,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.5.0' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.5.1' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [

@@ -1,13 +1,18 @@
 //! GlassBar: a glass dock that stands in for the Windows taskbar.
 //!
-//! `glassbar.exe`            runs the dock
-//! `glassbar.exe --restore`  only brings the Windows taskbar back, then exits
+//! `glassbar.exe`              runs the dock
+//! `glassbar.exe --restore`    stops a running dock and brings the Windows
+//!                             taskbar back, then exits
+//! `glassbar.exe --watch PID`  the watchdog (started by the dock itself):
+//!                             restores the taskbar if process PID dies
+//!                             without doing so
 
 #![windows_subsystem = "windows"]
 
 mod backdrop;
 mod claude;
 mod dock;
+mod guard;
 mod icons;
 mod settings;
 mod shell;
@@ -18,38 +23,42 @@ mod util;
 mod wallpaper;
 mod winlist;
 
-use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-use windows::Win32::System::Threading::CreateMutexW;
-
-/// True if another GlassBar is already running in this session.
-fn already_running() -> bool {
-    unsafe {
-        // The handle is kept for the life of the process on purpose.
-        let _mutex = CreateMutexW(None, false, w!("Local\\GlassBarDockSingleInstance"));
-        GetLastError() == ERROR_ALREADY_EXISTS
-    }
-}
-
 fn main() {
-    if std::env::args().any(|a| a == "--restore") {
-        util::log("main: --restore");
-        taskbar::restore();
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--watch") {
+        if let Some(pid) = args.get(i + 1).and_then(|p| p.parse::<u32>().ok()) {
+            guard::watch(pid);
+        }
         return;
     }
-    if already_running() {
+    if args.iter().any(|a| a == "--restore") {
+        util::log("main: --restore");
+        // A dock that is still running would hide the taskbar again.
+        guard::ask_running_dock_to_quit();
+        for _ in 0..10 {
+            if taskbar::restore() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        return;
+    }
+    if guard::already_running() {
         return;
     }
 
     util::rotate_log();
     util::log(format!("main: GlassBar {} starting", env!("CARGO_PKG_VERSION")));
 
-    // Whatever goes wrong, give the taskbar back before dying.
+    // Whatever goes wrong, give the taskbar back, then stop. A dock that
+    // kept running after a panic would be a frozen window with half of its
+    // threads gone.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         util::log(format!("PANIC: {}", info));
         dock::cleanup();
         default_hook(info);
+        std::process::exit(1);
     }));
 
     let app = tauri::Builder::default()

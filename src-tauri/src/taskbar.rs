@@ -6,12 +6,19 @@
 //!   2. In "hide" mode its window is hidden while the dock runs.
 //!
 //! Before the first change, the original auto-hide setting is written to
-//! `taskbar_state.json`. `restore()` puts it back and deletes the file. The
-//! file surviving a crash is what lets `glassbar.exe --restore`, the next
-//! launch, or the uninstaller undo everything.
+//! `taskbar_state.json`. `restore()` puts it back and deletes the file,
+//! but only once the setting really is back. The file surviving is what
+//! lets `glassbar.exe --restore`, the watchdog (`--watch`), the next
+//! launch, or the uninstaller undo everything after a crash.
+//!
+//! Every function that touches the taskbar takes one lock, and after
+//! `restore()` they all become no-ops for the rest of the process: a
+//! background thread must never hide the taskbar again once it was handed
+//! back.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::w;
@@ -20,7 +27,8 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+    FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible, ShowWindowAsync, SW_HIDE,
+    SW_SHOWNOACTIVATE,
 };
 
 use crate::util;
@@ -31,6 +39,11 @@ const HIDDEN: u8 = 2;
 
 /// The mode the dock wants. `ensure()` makes Windows match it.
 static MODE: AtomicU8 = AtomicU8::new(UNTOUCHED);
+/// Set by `restore()`: from then on this process leaves the taskbar alone.
+static FINISHED: AtomicBool = AtomicBool::new(false);
+/// Serialises everything below, so a restore cannot interleave with a
+/// half-finished hide on another thread.
+static LOCK: Mutex<()> = Mutex::new(());
 
 /// While the clock is before this (unix milliseconds), "hide" mode lets
 /// the taskbar stay visible. See `peek`.
@@ -47,19 +60,7 @@ fn peeking() -> bool {
     now_ms() < PEEK_UNTIL.load(Ordering::SeqCst)
 }
 
-/// Shows the real taskbar for a few seconds even in "hide" mode, so the
-/// user can reach the Windows tray icons and their menus. It is hidden
-/// again by the next `enforce()` after the time is up.
-pub fn peek(seconds: u64) {
-    PEEK_UNTIL.store(now_ms() + seconds * 1000, Ordering::SeqCst);
-    if let Some(h) = tray() {
-        unsafe {
-            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        }
-    }
-}
-
-fn state_path() -> PathBuf {
+pub fn state_path() -> PathBuf {
     util::data_dir().join("taskbar_state.json")
 }
 
@@ -68,6 +69,30 @@ fn tray() -> Option<HWND> {
         FindWindowW(w!("Shell_TrayWnd"), None)
             .ok()
             .filter(|h| !h.0.is_null())
+    }
+}
+
+/// The taskbars Windows puts on the other monitors.
+fn secondary_trays() -> Vec<HWND> {
+    let mut list = Vec::new();
+    let mut after: Option<HWND> = None;
+    unsafe {
+        while let Ok(h) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) {
+            if h.0.is_null() || list.len() >= 16 {
+                break;
+            }
+            list.push(h);
+            after = Some(h);
+        }
+    }
+    list
+}
+
+/// Shows or hides a taskbar window without waiting for Explorer: if
+/// Explorer is hung, a blocking call would hang the dock with it.
+fn set_visible(h: HWND, visible: bool) {
+    unsafe {
+        let _ = ShowWindowAsync(h, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
 }
 
@@ -100,6 +125,9 @@ fn set_autohide(taskbar: HWND, on: bool) {
 /// Chooses a taskbar mode: "autohide" (slides in at the screen edge) or
 /// anything else for fully hidden.
 pub fn apply(mode: &str) {
+    if FINISHED.load(Ordering::SeqCst) {
+        return;
+    }
     let m = if mode == "autohide" { AUTOHIDE } else { HIDDEN };
     MODE.store(m, Ordering::SeqCst);
     util::log(format!("taskbar: mode = {}", mode));
@@ -110,8 +138,9 @@ pub fn apply(mode: &str) {
 /// seconds because the taskbar may not exist yet right after sign-in, and
 /// is created anew whenever Explorer restarts.
 pub fn ensure() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let m = MODE.load(Ordering::SeqCst);
-    if m == UNTOUCHED {
+    if m == UNTOUCHED || FINISHED.load(Ordering::SeqCst) {
         return;
     }
     let Some(h) = tray() else { return };
@@ -126,13 +155,51 @@ pub fn ensure() {
     if !autohide_on() {
         set_autohide(h, true);
     }
-    unsafe {
-        let visible = IsWindowVisible(h).as_bool();
-        if m == HIDDEN && visible && !peeking() {
-            let _ = ShowWindow(h, SW_HIDE);
-        } else if m == AUTOHIDE && !visible {
-            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    let hide = m == HIDDEN && !peeking();
+    let visible = unsafe { IsWindowVisible(h).as_bool() };
+    if hide && visible {
+        set_visible(h, false);
+    } else if m == AUTOHIDE && !visible {
+        set_visible(h, true);
+    }
+    // The taskbars on other monitors follow the same mode.
+    for other in secondary_trays() {
+        let shown = unsafe { IsWindowVisible(other).as_bool() };
+        if hide && shown {
+            set_visible(other, false);
+        } else if m == AUTOHIDE && !shown {
+            set_visible(other, true);
         }
+    }
+}
+
+/// Windows re-shows the taskbar on its own now and then (opening Start, for
+/// example). Called on every window event to hide it again in "hide" mode.
+pub fn enforce() {
+    if MODE.load(Ordering::SeqCst) != HIDDEN || peeking() || FINISHED.load(Ordering::SeqCst) {
+        return;
+    }
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if MODE.load(Ordering::SeqCst) != HIDDEN || FINISHED.load(Ordering::SeqCst) {
+        return;
+    }
+    for h in tray().into_iter().chain(secondary_trays()) {
+        if unsafe { IsWindowVisible(h).as_bool() } {
+            set_visible(h, false);
+        }
+    }
+}
+
+/// Shows the real taskbar for a few seconds even in "hide" mode, so the
+/// user can reach the Windows tray icons and their menus. It is hidden
+/// again by the next `enforce()` after the time is up.
+pub fn peek(seconds: u64) {
+    if FINISHED.load(Ordering::SeqCst) {
+        return;
+    }
+    PEEK_UNTIL.store(now_ms() + seconds * 1000, Ordering::SeqCst);
+    if let Some(h) = tray() {
+        set_visible(h, true);
     }
 }
 
@@ -144,57 +211,66 @@ pub fn describe() -> String {
         Some(h) => {
             let mut r = windows::Win32::Foundation::RECT::default();
             let visible = unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
+                let _ = GetWindowRect(h, &mut r);
                 IsWindowVisible(h).as_bool()
             };
             format!(
-                "taskbar visible={} rect=({},{})-({},{}) autohide={} mode={}",
+                "taskbar visible={} rect=({},{})-({},{}) autohide={} mode={} others={}",
                 visible,
                 r.left,
                 r.top,
                 r.right,
                 r.bottom,
                 autohide_on(),
-                MODE.load(Ordering::SeqCst)
+                MODE.load(Ordering::SeqCst),
+                secondary_trays().len()
             )
-        }
-    }
-}
-
-/// Windows re-shows the taskbar on its own now and then (opening Start, for
-/// example). Called on every window event to hide it again in "hide" mode.
-pub fn enforce() {
-    if MODE.load(Ordering::SeqCst) != HIDDEN || peeking() {
-        return;
-    }
-    if let Some(h) = tray() {
-        unsafe {
-            if IsWindowVisible(h).as_bool() {
-                let _ = ShowWindow(h, SW_HIDE);
-            }
         }
     }
 }
 
 /// Puts the taskbar back exactly as it was before GlassBar touched it.
 /// Safe to call any number of times, from any process.
-pub fn restore() {
+///
+/// Returns true when there is nothing left to undo. It returns false, and
+/// keeps the saved state for a later attempt, if Explorer's taskbar was
+/// not there to be restored (Explorer restarting, or already gone during
+/// sign-out).
+pub fn restore() -> bool {
+    FINISHED.store(true, Ordering::SeqCst);
     MODE.store(UNTOUCHED, Ordering::SeqCst);
+    // A thread may be in the middle of ensure(): wait for it, so that our
+    // changes are the last ones. try_lock covers a panic raised while this
+    // same thread held the lock.
+    let _guard = match LOCK.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            LOCK.try_lock().ok()
+        }
+    };
+
     let taskbar = tray();
-    if let Some(h) = taskbar {
-        unsafe {
-            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        }
+    for h in taskbar.into_iter().chain(secondary_trays()) {
+        set_visible(h, true);
     }
-    match std::fs::read_to_string(state_path()) {
-        Ok(txt) => {
-            let was_on = txt.contains("\"autohide_was_on\":true");
-            if let Some(h) = taskbar {
-                set_autohide(h, was_on);
-            }
-            let _ = std::fs::remove_file(state_path());
-            util::log(format!("taskbar: restored, autohide back to {}", was_on));
-        }
-        Err(_) => util::log("taskbar: restore called, nothing saved to undo"),
+    let Ok(txt) = std::fs::read_to_string(state_path()) else {
+        util::log("taskbar: restore called, nothing saved to undo");
+        return true;
+    };
+    let was_on = txt.contains("\"autohide_was_on\":true");
+    let Some(h) = taskbar else {
+        util::log("taskbar: no taskbar to restore right now, keeping the saved state");
+        return false;
+    };
+    set_autohide(h, was_on);
+    if autohide_on() == was_on {
+        let _ = std::fs::remove_file(state_path());
+        util::log(format!("taskbar: restored, autohide back to {}", was_on));
+        true
+    } else {
+        util::log("taskbar: auto-hide did not change back, keeping the saved state");
+        false
     }
 }

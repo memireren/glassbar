@@ -11,7 +11,7 @@
 
   const TAURI = window.__TAURI__;
   // Opened in a plain browser there is no backend: keep values in memory.
-  const mock = { settings: { theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true, show_claude: true, live_glass: true, reserve_space: true, tray_style: 'list', ui: {} }, autostart: true, version: '0.5.0' };
+  const mock = { settings: { theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true, show_claude: true, live_glass: true, reserve_space: true, tray_style: 'list', ui: {} }, autostart: true, version: '0.5.1' };
   const invoke = TAURI ? TAURI.core.invoke : async (cmd, args = {}) => {
     if (cmd === 'set_setting') {
       if (args.key === 'autostart') mock.autostart = args.value;
@@ -42,9 +42,10 @@
     else document.body.style.removeProperty('--accent');
     document.getElementById('version').textContent = version;
 
-    for (const el of document.querySelectorAll('.sw[data-key]')) {
+    for (const el of document.querySelectorAll('.sw[data-key], .wtile[data-key]')) {
       el.classList.toggle('on', !!valueOf(payload, el.dataset.key));
     }
+    paintClockPreview(payload.settings);
     for (const group of document.querySelectorAll('.seg[data-key], .swatches[data-key]')) {
       const current = String(valueOf(payload, group.dataset.key));
       for (const b of group.children) b.classList.toggle('sel', b.dataset.value === current);
@@ -53,6 +54,24 @@
       if (el !== dragging) el.value = valueOf(payload, el.dataset.key);
     }
   }
+
+  // The clock tile shows the time in the chosen format.
+  let clockSettings = null;
+  function paintClockPreview(settings) {
+    clockSettings = settings || clockSettings;
+    if (!clockSettings) return;
+    const fmt = { hour: '2-digit', minute: '2-digit' };
+    if (GlassOptions.get(clockSettings, 'ui_clock_seconds')) fmt.second = '2-digit';
+    const mode = GlassOptions.get(clockSettings, 'ui_clock');
+    if (mode === '24') fmt.hour12 = false;
+    if (mode === '12') fmt.hour12 = true;
+    const now = new Date();
+    document.getElementById('prev-time').textContent = new Intl.DateTimeFormat(undefined, fmt).format(now);
+    document.getElementById('prev-date').textContent = GlassOptions.get(clockSettings, 'ui_show_date')
+      ? new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' }).format(now)
+      : '';
+  }
+  setInterval(() => paintClockPreview(), 1000);
 
   const set = async (key, value) => show(await invoke('set_setting', { key, value }));
 
@@ -68,7 +87,8 @@
     accents.appendChild(b);
   }
 
-  for (const el of document.querySelectorAll('.sw[data-key]')) {
+  // Switches, and the widget tiles (which work the same way).
+  for (const el of document.querySelectorAll('.sw[data-key], .wtile[data-key]')) {
     el.addEventListener('click', () => set(el.dataset.key, !el.classList.contains('on')));
   }
   for (const group of document.querySelectorAll('.seg[data-key], .swatches[data-key]')) {
@@ -90,6 +110,8 @@
       dragging = null;
       send();
     });
+    // "change" does not fire when the thumb ends where it started.
+    for (const ev of ['pointerup', 'blur']) el.addEventListener(ev, () => { if (dragging === el) dragging = null; });
   }
 
   // Tabs

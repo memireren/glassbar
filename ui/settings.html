@@ -94,6 +94,47 @@
     .swatches button { width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent; background-clip: padding-box; }
     .swatches button.sel { border-color: var(--fg); }
     .swatches button.theme { background: conic-gradient(#4cc2ff, #8b7bff, #ff7ab8, #ff8a4c, #f2c94c, #5ddc86, #4cc2ff); }
+
+    /* Widget gallery: each tile shows the widget the way the dock does */
+    body { --prev-bg: rgba(14, 18, 26, 0.62); --prev-fg: #ffffff; --prev-dim: rgba(255, 255, 255, 0.66); --prev-track: rgba(255, 255, 255, 0.22); }
+    body[data-theme="frost"] { --prev-bg: rgba(255, 255, 255, 0.82); --prev-fg: #151a22; --prev-dim: rgba(21, 26, 34, 0.62); --prev-track: rgba(0, 0, 0, 0.14); }
+    body[data-theme="midnight"] { --prev-bg: #0a0b0e; }
+    .gallery { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .wtile { display: flex; flex-direction: column; align-items: stretch; gap: 6px; text-align: center; }
+    .wprev {
+      position: relative;
+      height: 62px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      border-radius: 14px;
+      background: var(--prev-bg);
+      color: var(--prev-fg);
+      border: 1px solid var(--line);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      transition: opacity 0.15s, filter 0.15s, border-color 0.15s;
+    }
+    .wtile:hover .wprev { border-color: var(--accent); }
+    .wname { font-size: 12px; color: var(--dim); }
+    /* Not in the dock: shown faded and grey */
+    .wtile:not(.on) .wprev { opacity: 0.45; filter: grayscale(1); }
+    .wtile.on .wname { color: var(--fg); }
+    .wprev .check { position: absolute; top: 5px; right: 5px; width: 15px; height: 15px; border-radius: 50%; border: 1.5px solid var(--prev-dim); }
+    .wtile.on .check { background: var(--accent); border-color: var(--accent); }
+    .wtile.on .check::after { content: ""; position: absolute; left: 4px; top: 1.5px; width: 3.5px; height: 6.5px; border: solid var(--on-accent); border-width: 0 1.8px 1.8px 0; transform: rotate(45deg); }
+    .wprev svg.line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+    .wprev b { font-weight: 600; }
+    .wprev em { font-style: normal; color: var(--prev-dim); font-weight: 600; font-size: 10.5px; }
+    .wprev .two { display: grid; gap: 3px; }
+    .wprev .two > span { display: flex; align-items: center; gap: 6px; }
+    .wprev .two em { width: 30px; text-align: left; }
+    .wprev .two b { min-width: 28px; text-align: right; }
+    .wprev u { width: 30px; height: 4px; border-radius: 2px; background: var(--prev-track); overflow: hidden; text-decoration: none; }
+    .wprev u s { display: block; height: 100%; border-radius: 2px; background: var(--accent); }
+    .clockprev { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
+    .clockprev b { font-size: 13px; }
   </style>
 </head>
 <body data-theme="glass">
@@ -166,29 +207,80 @@
   <section class="page" data-page="dock" hidden>
     <div class="card">
       <div class="row"><div class="text">Sabitlenmiş uygulamalar<div class="sub">Windows görev çubuğuna sabitlediklerin, açık olmasalar da görünür.</div></div><button class="sw" data-key="show_pinned" aria-label="Sabitlenmiş uygulamalar"></button></div>
-      <div class="row"><div class="text">Ara düğmesi</div><button class="sw" data-key="ui_show_search" aria-label="Ara düğmesi"></button></div>
-      <div class="row"><div class="text">Görev görünümü düğmesi</div><button class="sw" data-key="ui_show_taskview" aria-label="Görev görünümü düğmesi"></button></div>
-      <div class="row"><div class="text">Arka plan uygulamaları oku</div><button class="sw" data-key="ui_show_tray" aria-label="Arka plan uygulamaları oku"></button></div>
       <div class="row">
         <div class="text">Arka plan uygulamaları görünümü</div>
         <div class="seg" data-key="tray_style">
           <button data-value="list">İsimli liste</button><button data-value="grid">Yalnızca simgeler</button>
         </div>
       </div>
-      <div class="row"><div class="text">Hızlı ayarlar düğmesi</div><button class="sw" data-key="ui_show_quick" aria-label="Hızlı ayarlar düğmesi"></button></div>
-      <div class="row"><div class="text">Bildirim zili</div><button class="sw" data-key="ui_show_bell" aria-label="Bildirim zili"></button></div>
     </div>
   </section>
 
   <section class="page" data-page="widgets" hidden>
-    <div class="card">
-      <div class="row"><div class="text">Claude kullanımı<div class="sub">Bu bilgisayardaki Claude Code oturumlarının token sayısı.</div></div><button class="sw" data-key="show_claude" aria-label="Claude kullanımı"></button></div>
-      <div class="row"><div class="text">CPU / RAM göstergesi</div><button class="sw" data-key="show_stats" aria-label="CPU / RAM göstergesi"></button></div>
-      <div class="row"><div class="text">Pil<div class="sub">Yalnızca pili olan bilgisayarlarda görünür.</div></div><button class="sw" data-key="ui_show_battery" aria-label="Pil"></button></div>
+    <!-- Each tile is the widget as it looks in the dock. Click a tile to
+         add it to the dock or take it out; the tick in its corner shows
+         which it is. -->
+    <div class="gallery">
+      <button class="wtile" data-key="show_claude">
+        <span class="wprev"><i class="check"></i>
+          <svg viewBox="0 0 20 20" width="18" height="18"><path fill="#e8875c" d="M10 1.2c.55 4.75 4.05 8.25 8.8 8.8-4.75.55-8.25 4.05-8.8 8.8-.55-4.75-4.05-8.25-8.8-8.8 4.75-.55 8.25-4.05 8.8-8.8z"/></svg>
+          <span class="two"><span><em>5 sa</em><b>832K</b></span><span><em>7 gün</em><b>11M</b></span></span>
+        </span>
+        <span class="wname">Claude kullanımı</span>
+      </button>
+      <button class="wtile" data-key="show_stats">
+        <span class="wprev"><i class="check"></i>
+          <span class="two"><span><em>CPU</em><u><s style="width:23%"></s></u><b>23%</b></span><span><em>RAM</em><u><s style="width:61%"></s></u><b>61%</b></span></span>
+        </span>
+        <span class="wname">CPU / RAM</span>
+      </button>
+      <button class="wtile" data-key="ui_show_battery">
+        <span class="wprev"><i class="check"></i>
+          <svg viewBox="0 0 26 14" width="24" height="13"><rect x="0.75" y="0.75" width="21.5" height="12.5" rx="3.6" fill="none" stroke="currentColor" stroke-width="1.2" opacity=".75"/><rect x="23.4" y="4.4" width="2" height="5.2" rx="1" fill="currentColor" opacity=".75"/><rect x="2.6" y="2.6" width="14.6" height="8.8" rx="2" fill="currentColor"/></svg>
+          <b>82%</b>
+        </span>
+        <span class="wname">Pil</span>
+      </button>
+      <button class="wtile" data-key="ui_show_clock">
+        <span class="wprev"><i class="check"></i>
+          <span class="clockprev"><b id="prev-time">12:00</b><em id="prev-date"></em></span>
+        </span>
+        <span class="wname">Saat</span>
+      </button>
+      <button class="wtile" data-key="ui_show_search">
+        <span class="wprev"><i class="check"></i>
+          <svg viewBox="0 0 20 20" width="19" height="19" class="line"><circle cx="8.6" cy="8.6" r="5.4"/><path d="M12.8 12.8 17.4 17.4"/></svg>
+        </span>
+        <span class="wname">Ara</span>
+      </button>
+      <button class="wtile" data-key="ui_show_taskview">
+        <span class="wprev"><i class="check"></i>
+          <svg viewBox="0 0 20 20" width="19" height="19" class="line"><rect x="2.4" y="5.6" width="10.4" height="9.6" rx="2"/><path d="M6.4 3h9.2a2 2 0 0 1 2 2v7.6"/></svg>
+        </span>
+        <span class="wname">Görev görünümü</span>
+      </button>
+      <button class="wtile" data-key="ui_show_tray">
+        <span class="wprev"><i class="check"></i>
+          <svg viewBox="0 0 20 20" width="18" height="18" class="line"><path d="M5.2 12.4 10 7.6l4.8 4.8"/></svg>
+        </span>
+        <span class="wname">Arka plan uygulamaları</span>
+      </button>
+      <button class="wtile" data-key="ui_show_quick">
+        <span class="wprev"><i class="check"></i>
+          <svg viewBox="0 0 20 20" width="19" height="19" class="line"><path d="M3 6h7.2M14.4 6H17M3 14h2.6M9.8 14H17"/><circle cx="12.3" cy="6" r="2.1"/><circle cx="7.7" cy="14" r="2.1"/></svg>
+        </span>
+        <span class="wname">Hızlı ayarlar</span>
+      </button>
+      <button class="wtile" data-key="ui_show_bell">
+        <span class="wprev"><i class="check"></i>
+          <svg viewBox="0 0 20 20" width="18" height="18" class="line"><path d="M5 8.4a5 5 0 0 1 10 0c0 3.6 1.5 4.7 1.5 5.6h-13c0-.9 1.5-2 1.5-5.6zM8.2 16.6a2 2 0 0 0 3.6 0"/></svg>
+        </span>
+        <span class="wname">Bildirim zili</span>
+      </button>
     </div>
-    <h2>Saat</h2>
+
+    <h2>Saat seçenekleri</h2>
     <div class="card">
-      <div class="row"><div class="text">Saati göster</div><button class="sw" data-key="ui_show_clock" aria-label="Saati göster"></button></div>
       <div class="row">
         <div class="text">Saat biçimi</div>
         <div class="seg" data-key="ui_clock">

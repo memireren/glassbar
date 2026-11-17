@@ -65,7 +65,8 @@ Eski hale dönmenin yolları:
 | Durum | Ne yapmalı |
 | --- | --- |
 | Normal kapatma | Dock'a sağ tık → **GlassBar'ı kapat**. Görev çubuğu eski ayarıyla geri gelir. |
-| Uygulama çöktü, görev çubuğu yok | Başlat menüsünde **GlassBar - Restore Windows Taskbar** kısayolunu çalıştır (Windows tuşu → "restore" yaz). |
+| Uygulama çöktü ya da Görev Yöneticisi'nden kapatıldı | Bir şey yapmana gerek yok: arka planda bekleyen küçük bir bekçi süreç (`glassbar.exe --watch`) dock'un kapandığını görür ve görev çubuğunu geri getirir. |
+| Bekçi de çalışmadıysa, görev çubuğu yok | Başlat menüsünde **GlassBar - Restore Windows Taskbar** kısayolunu çalıştır (Windows tuşu → "restore" yaz). |
 | Kısayol da yoksa | `Win + R` → `"%LOCALAPPDATA%\GlassBar\glassbar.exe" --restore` |
 | Hiçbiri olmadı | `Ctrl + Shift + Esc` → Görev Yöneticisi → **Windows Gezgini** → Yeniden başlat. Sonra Ayarlar → Kişiselleştirme → Görev çubuğu → "Görev çubuğunu otomatik gizle" kutusunu kapat. |
 | Tamamen kaldırma | Ayarlar → Uygulamalar → GlassBar → Kaldır. Kaldırıcı önce görev çubuğunu geri getirir. |
@@ -177,6 +178,7 @@ etiket gönderilir ──> GitHub derler ──> Releases'e kurulum dosyası kon
 | `src-tauri/src/dock.rs` | Pencere, tıklanabilir bölge, komutlar, arka plan iş parçacıkları |
 | `src-tauri/src/winlist.rs` | Açık pencereler ve sabitlenmiş uygulamalar |
 | `src-tauri/src/taskbar.rs` | Windows görev çubuğunu gizleme ve geri getirme |
+| `src-tauri/src/guard.rs` | Tek kopya denetimi, "kapat" sinyali ve çökme bekçisi |
 | `src-tauri/src/backdrop.rs` | Canlı cam için ekranın dock arkasındaki bölümünü yakalar |
 | `ui/glass.js` | Camı çizen WebGL shader (bulanıklık, kenar bükülmesi, parlama) |
 | `ui/options.js` | Görünüm seçenekleri ve varsayılanları (dock ve ayarlar penceresi ortak kullanır) |

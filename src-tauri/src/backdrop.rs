@@ -77,6 +77,10 @@ struct State {
     /// times ten (so 30 = each kept pixel covers 3 x 3 CSS pixels).
     interval_ms: AtomicU32,
     coarseness_x10: AtomicU32,
+    /// Number of the last picture sent. Lives here, not in the capture
+    /// handler, so numbering continues across capture restarts and the UI
+    /// never mistakes a new picture for one it already has.
+    seq: AtomicU32,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -90,6 +94,7 @@ pub fn init(notify: impl Fn(u32) + Send + Sync + 'static) {
         warned: AtomicBool::new(false),
         interval_ms: AtomicU32::new(40),
         coarseness_x10: AtomicU32::new(30),
+        seq: AtomicU32::new(0),
     });
 }
 
@@ -213,7 +218,7 @@ pub fn latest_frame(after: u32) -> Vec<u8> {
 struct Handler {
     last_frame: Instant,
     last_hash: u64,
-    seq: u32,
+    first: bool,
     scratch: Vec<u8>,
     // For the occasional log line about how much work this is.
     frames: u32,
@@ -230,7 +235,7 @@ impl GraphicsCaptureApiHandler for Handler {
         Ok(Handler {
             last_frame: Instant::now(),
             last_hash: 0,
-            seq: 0,
+            first: true,
             scratch: Vec::new(),
             frames: 0,
             sent: 0,
@@ -249,7 +254,7 @@ impl GraphicsCaptureApiHandler for Handler {
         let Some(state) = STATE.get() else { return Ok(()) };
         let gap = Duration::from_millis(state.interval_ms.load(Ordering::SeqCst) as u64);
         // The very first frame is always taken; later ones are spaced out.
-        if self.seq != 0 && self.last_frame.elapsed() + Duration::from_millis(4) < gap {
+        if !self.first && self.last_frame.elapsed() + Duration::from_millis(4) < gap {
             return Ok(());
         }
         let (band, target) = {
@@ -261,6 +266,7 @@ impl GraphicsCaptureApiHandler for Handler {
         };
         let started = Instant::now();
         self.last_frame = started;
+        self.first = false;
 
         // The wanted rectangle in monitor pixels, kept inside the frame.
         let scale = band.scale.max(0.25);
@@ -344,11 +350,12 @@ impl GraphicsCaptureApiHandler for Handler {
         self.frames += 1;
         if hash != self.last_hash {
             self.last_hash = hash;
-            self.seq = self.seq.wrapping_add(1).max(1);
+            let seq = state.seq.load(Ordering::SeqCst).wrapping_add(1).max(1);
+            state.seq.store(seq, Ordering::SeqCst);
             self.sent += 1;
             {
                 let mut latest = state.latest.lock().unwrap();
-                latest.seq = self.seq;
+                latest.seq = seq;
                 latest.width = ow as u16;
                 latest.height = oh as u16;
                 latest.css = [
@@ -360,7 +367,7 @@ impl GraphicsCaptureApiHandler for Handler {
                 // Swap rather than copy: the old buffer becomes scratch.
                 std::mem::swap(&mut latest.pixels, &mut self.scratch);
             }
-            (state.notify)(self.seq);
+            (state.notify)(seq);
         }
 
         self.busy += started.elapsed();
