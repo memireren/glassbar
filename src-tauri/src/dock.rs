@@ -26,7 +26,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SNAPSHOT};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, SHAppBarMessage, SetWindowSubclass, ABE_BOTTOM, ABM_NEW, ABM_REMOVE,
+    DefSubclassProc, SetWindowSubclass, ABE_BOTTOM, ABM_NEW, ABM_REMOVE,
     ABM_SETPOS, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, ShowWindowAsync, SystemParametersInfoW, MSLLHOOKSTRUCT, SPIF_SENDCHANGE, SPI_SETWORKAREA, SW_MAXIMIZE, SW_RESTORE, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
@@ -216,7 +216,7 @@ fn layout(s: &Shared) {
             let mut abd = appbar_data(hwnd);
             if reserve {
                 if !s.appbar_registered.swap(true, Ordering::SeqCst) {
-                    let ok = SHAppBarMessage(ABM_NEW, &mut abd);
+                    let ok = taskbar::appbar_message(ABM_NEW, &mut abd);
                     util::log(format!("appbar: registered with Windows -> {}", ok));
                 }
                 abd.uEdge = ABE_BOTTOM;
@@ -226,9 +226,9 @@ fn layout(s: &Shared) {
                     right: g.right,
                     bottom: g.bottom,
                 };
-                SHAppBarMessage(ABM_SETPOS, &mut abd);
+                taskbar::appbar_message(ABM_SETPOS, &mut abd);
             } else if s.appbar_registered.swap(false, Ordering::SeqCst) {
-                SHAppBarMessage(ABM_REMOVE, &mut abd);
+                taskbar::appbar_message(ABM_REMOVE, &mut abd);
             }
         }
     }
@@ -250,29 +250,16 @@ fn layout(s: &Shared) {
     }
 }
 
-/// Set while the work area was shrunk by us directly (see below).
-static WORK_AREA_FORCED: AtomicBool = AtomicBool::new(false);
-
-fn set_work_area(rc: RECT) {
-    let mut rc = rc;
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_SETWORKAREA,
-            0,
-            Some(&mut rc as *mut RECT as *mut std::ffi::c_void),
-            SPIF_SENDCHANGE,
-        );
-    }
-}
-
-/// Makes sure maximised windows really end at the dock's top edge.
+/// Checks that Windows honoured the reserved strip, and says so in the
+/// log if it did not. It only reports.
 ///
-/// Reserving the strip is a request to Windows (the AppBar registration in
-/// `layout`). If the work area shows that the request had no effect, the
-/// work area is set directly instead, and windows that are already
-/// maximised are fitted to it. Called every few seconds from the watcher.
-fn ensure_work_area(s: &Shared) {
-    if !s.ready.load(Ordering::SeqCst) || s.cleaned.load(Ordering::SeqCst) {
+/// (Version 0.6.1 tried to correct the work area itself here and to refit
+/// maximised windows. Explorer kept putting its own value back, and the
+/// two fought in a loop that kept resizing the user's windows. Never
+/// "fix" the work area from here: find out why the AppBar request did not
+/// take instead.)
+fn check_work_area(s: &Shared, reported: &mut bool) {
+    if *reported || !s.ready.load(Ordering::SeqCst) || s.cleaned.load(Ordering::SeqCst) {
         return;
     }
     let (reserve, dock_scale) = {
@@ -280,7 +267,7 @@ fn ensure_work_area(s: &Shared) {
         (st.reserve_space, st.dock_scale())
     };
     let g = *s.geometry.lock().unwrap();
-    if g.right <= g.left {
+    if !reserve || g.right <= g.left {
         return;
     }
     unsafe {
@@ -292,43 +279,14 @@ fn ensure_work_area(s: &Shared) {
         if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
             return;
         }
-        let work = mi.rcWork;
         let want_bottom = g.bottom - g.strip_h(dock_scale);
-        if reserve {
-            if work.bottom > want_bottom + 2 {
-                if !WORK_AREA_FORCED.swap(true, Ordering::SeqCst) {
-                    util::log(format!(
-                        "work area: ends at {} but should end at {}; setting it directly",
-                        work.bottom, want_bottom
-                    ));
-                }
-                set_work_area(RECT { bottom: want_bottom, ..work });
-                // Windows maximised before this still have the old size.
-                for h in winlist::maximised_on_primary(s.own_pid) {
-                    let _ = ShowWindowAsync(h, SW_RESTORE);
-                    let _ = ShowWindowAsync(h, SW_MAXIMIZE);
-                }
-            }
-        } else if WORK_AREA_FORCED.swap(false, Ordering::SeqCst) {
-            set_work_area(mi.rcMonitor);
-        }
-    }
-}
-
-/// Gives the whole screen back if `ensure_work_area` had to step in.
-fn release_work_area() {
-    if !WORK_AREA_FORCED.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            set_work_area(mi.rcMonitor);
-        }
+        *reported = true;
+        util::log(format!(
+            "work area: ends at {}, the dock's top edge is at {} ({})",
+            mi.rcWork.bottom,
+            want_bottom,
+            if (mi.rcWork.bottom - want_bottom).abs() <= 2 { "ok" } else { "NOT reserved" }
+        ));
     }
 }
 
@@ -660,6 +618,7 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
     let mut last_slow: Option<Instant> = None;
     let mut backdrop_retry: Option<Instant> = None;
     let mut diag_left = 2u32;
+    let mut work_area_reported = false;
 
     loop {
         let _ = rx.recv_timeout(Duration::from_millis(700));
@@ -678,7 +637,7 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
             tracker.refresh_pinned();
             taskbar::ensure();
             ensure_styles(own);
-            ensure_work_area(&s);
+            check_work_area(&s, &mut work_area_reported);
             if diag_left > 0 && s.ready.load(Ordering::SeqCst) {
                 diag_left -= 1;
                 log_bottom_corner(&s);
@@ -952,11 +911,8 @@ pub fn cleanup() {
             }
             if s.appbar_registered.swap(false, Ordering::SeqCst) {
                 let mut abd = appbar_data(HWND(s.hwnd as _));
-                unsafe {
-                    SHAppBarMessage(ABM_REMOVE, &mut abd);
-                }
+                taskbar::appbar_message(ABM_REMOVE, &mut abd);
             }
-            release_work_area();
             taskbar::restore();
         }
         None => {

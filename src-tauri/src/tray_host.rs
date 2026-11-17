@@ -21,7 +21,7 @@
 
 use std::ffi::c_void;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use base64::Engine;
@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, DrawIconEx,
     GetCursorPos, GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindow, PostMessageW,
     RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW, SetTimer,
-    SetWindowPos, TranslateMessage, DI_NORMAL, HICON, HWND_BROADCAST, HWND_TOPMOST, MSG,
+    SetWindowPos, TranslateMessage, DI_NORMAL, HICON, HWND_BOTTOM, HWND_BROADCAST, HWND_TOPMOST, MSG, SWP_NOMOVE, SWP_NOSIZE,
     SMTO_ABORTIFHUNG, SWP_NOACTIVATE, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -89,6 +89,38 @@ struct Icon {
 static ICONS: Mutex<Vec<Icon>> = Mutex::new(Vec::new());
 /// Our own "Shell_TrayWnd" window (0 until created).
 static HOST: AtomicIsize = AtomicIsize::new(0);
+/// True while the host has stepped behind Explorer's taskbar on purpose.
+static STEPPED_ASIDE: AtomicBool = AtomicBool::new(false);
+static ASIDE_GATE: Mutex<()> = Mutex::new(());
+
+/// Runs `f` with Explorer's taskbar, not ours, first in line.
+///
+/// AppBar requests (`SHAppBarMessage`: reserving the dock's strip, the
+/// taskbar's auto-hide switch) cannot be passed on the way tray icons are.
+/// Windows hands their data to the process that owns the window it found,
+/// so a request that finds our window gives the data to GlassBar, and
+/// Explorer, receiving the forwarded message, cannot read it: the request
+/// silently does nothing. For the duration of `f` our window therefore
+/// moves to the back of the window order, so the request finds Explorer.
+pub fn with_real_taskbar<T>(f: impl FnOnce() -> T) -> T {
+    let host = HOST.load(Ordering::SeqCst);
+    if host == 0 {
+        return f();
+    }
+    let _gate = ASIDE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let hwnd = HWND(host as *mut c_void);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    STEPPED_ASIDE.store(true, Ordering::SeqCst);
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, flags);
+    }
+    let result = f();
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+    }
+    STEPPED_ASIDE.store(false, Ordering::SeqCst);
+    result
+}
 
 fn icons() -> std::sync::MutexGuard<'static, Vec<Icon>> {
     ICONS.lock().unwrap_or_else(|e| e.into_inner())
@@ -315,6 +347,9 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 /// makes Shell_NotifyIcon find it first) and gives it the real taskbar's
 /// rectangle, for programs that ask the taskbar where it is.
 unsafe fn stay_in_front(hwnd: HWND) {
+    if STEPPED_ASIDE.load(Ordering::SeqCst) {
+        return;
+    }
     let mut rect = RECT::default();
     if let Some(real) = taskbar::real_tray() {
         let _ = GetWindowRect(real, &mut rect);

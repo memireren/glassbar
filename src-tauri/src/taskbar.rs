@@ -129,6 +129,13 @@ fn set_visible(h: HWND, visible: bool) {
     }
 }
 
+/// `SHAppBarMessage`, guaranteed to reach Explorer's taskbar rather than
+/// GlassBar's own tray-icon window (see `tray_host::with_real_taskbar`).
+/// Every AppBar call in the program goes through here.
+pub fn appbar_message(message: u32, data: &mut APPBARDATA) -> usize {
+    crate::tray_host::with_real_taskbar(|| unsafe { SHAppBarMessage(message, data) })
+}
+
 fn appbar_data() -> APPBARDATA {
     APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -138,7 +145,7 @@ fn appbar_data() -> APPBARDATA {
 
 fn autohide_on() -> bool {
     let mut abd = appbar_data();
-    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+    let state = appbar_message(ABM_GETSTATE, &mut abd);
     (state as u32) & (ABS_AUTOHIDE as u32) != 0
 }
 
@@ -150,9 +157,7 @@ fn set_autohide(taskbar: HWND, on: bool) {
     } else {
         ABS_ALWAYSONTOP as isize
     });
-    unsafe {
-        SHAppBarMessage(ABM_SETSTATE, &mut abd);
-    }
+    appbar_message(ABM_SETSTATE, &mut abd);
 }
 
 /// Chooses a taskbar mode: "autohide" (slides in at the screen edge) or

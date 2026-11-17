@@ -333,22 +333,6 @@ pub fn fullscreen_on_primary(own: HWND) -> bool {
     }
 }
 
-/// Maximised app windows on the primary monitor.
-pub fn maximised_on_primary(own_pid: u32) -> Vec<HWND> {
-    unsafe {
-        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        top_windows()
-            .into_iter()
-            .filter(|h| {
-                IsWindowVisible(*h).as_bool()
-                    && IsZoomed(*h).as_bool()
-                    && window_pid(*h) != own_pid
-                    && MonitorFromWindow(*h, MONITOR_DEFAULTTONEAREST) == primary
-            })
-            .collect()
-    }
-}
-
 // ----------------------------------------------------------------- pinned
 
 fn pinned_dir() -> Option<PathBuf> {
