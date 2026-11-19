@@ -92,6 +92,8 @@ button {
 [hidden] { display: none !important; }
 /* Switched off in the settings */
 .off { display: none !important; }
+/* Stepped aside because the app icons needed the room (see render()) */
+.squeezed { display: none !important; }
 
 #glass {
   position: fixed;
@@ -370,6 +372,9 @@ body.gl:not([data-theme="midnight"]) .glass::before { display: none; }
 #batt-fill { fill: currentColor; }
 .batt.low #batt-fill { fill: #ff6b5c; }
 .batt.charging #batt-fill { fill: #5ddc86; }
+/* Lightning bolt over the battery while it charges */
+.batt .bolt { display: none; fill: #fff; stroke: rgba(0, 0, 0, 0.5); stroke-width: 0.7; stroke-linejoin: round; paint-order: stroke; }
+.batt.charging .bolt { display: inline; }
 
 .clock {
   display: flex;

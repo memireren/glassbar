@@ -11,7 +11,7 @@
 
   const TAURI = window.__TAURI__;
   // Opened in a plain browser there is no backend: keep values in memory.
-  const mock = { settings: { theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true, show_claude: true, live_glass: true, reserve_space: true, tray_view: 'list', ui: {} }, autostart: true, version: '0.6.3' };
+  const mock = { settings: { theme: 'glass', taskbar_mode: 'hide', show_pinned: true, show_stats: true, show_claude: true, live_glass: true, reserve_space: true, tray_view: 'list', ui: {} }, autostart: true, monitors: 2, version: '0.7.0' };
   const invoke = TAURI ? TAURI.core.invoke : async (cmd, args = {}) => {
     if (cmd === 'set_setting') {
       if (args.key === 'autostart') mock.autostart = args.value;
@@ -41,6 +41,10 @@
     if (accent) document.body.style.setProperty('--accent', accent);
     else document.body.style.removeProperty('--accent');
     document.getElementById('version').textContent = version;
+    // The screen choice only makes sense with more than one screen.
+    const screens = Number(payload.monitors) || 1;
+    document.getElementById('monitor-row').hidden = screens < 2;
+    for (const b of document.getElementById('monitor-seg').children) b.hidden = Number(b.dataset.value) >= screens;
 
     for (const el of document.querySelectorAll('.sw[data-key], .wtile[data-key]')) {
       el.classList.toggle('on', !!valueOf(payload, el.dataset.key));

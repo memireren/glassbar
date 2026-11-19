@@ -10,6 +10,9 @@ Windows 11 için cam görünümlü, kendi yazdığımız görev çubuğu (dock).
 - Orta tık veya Shift + tık: uygulamadan yeni pencere açar.
 - Sağ tık (ikon): pencere listesi, yeni pencere, kapat.
 - Sağdaki yukarı ok gizli simgeleri (simge alanındaki uygulamaları) listeler. Sol tık uygulamanın kendi tepkisini verir (çoğunda pencereyi açar), çift tık ve sağ tık da uygulamaya iletilir; sağ tık uygulamanın kendi menüsünü açar. Liste ayarlardan "yalnızca simgeler" görünümüne alınabilir.
+- Aynı uygulamanın pencereleri tek simgede toplanır; ayarlardan gruplama kapatılırsa her pencere kendi simgesini alır.
+- Yer daraldığında önce Claude, sonra CPU / RAM widget'ı kendiliğinden gizlenir; yer açılınca geri gelir.
+- Birden fazla ekran varsa dock'un hangi ekranda duracağı ayarlardan seçilir.
 - Uygulamalar dock'a sığmayınca son ikonun sağında "…" düğmesi belirir; sığmayanlar yukarı açılan listede durur.
 - Sağ tık (dock'un boş yeri): kısa menü (Görev Yöneticisi, masaüstünü göster, GlassBar ayarları, kapat). Ayarlar ayrı bir pencerede açılır.
 - Arka plan uygulamaları listesi ayarlardan "yalnızca simgeler" görünümüne alınabilir.

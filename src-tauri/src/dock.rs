@@ -18,7 +18,8 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
-    MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGN_OR,
+    EnumDisplayMonitors, MonitorFromPoint, SetWindowRgn, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, RGN_OR,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
@@ -76,6 +77,8 @@ pub struct Geometry {
     right: i32,
     bottom: i32,
     dpi: u32,
+    /// The monitor these numbers describe (an HMONITOR).
+    hmon: isize,
 }
 
 impl Geometry {
@@ -156,9 +159,47 @@ pub fn wake() {
 
 // ------------------------------------------------------------- geometry
 
-fn primary_geometry() -> Geometry {
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _dc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> windows::core::BOOL {
+    let list = &mut *(lparam.0 as *mut Vec<HMONITOR>);
+    list.push(monitor);
+    windows::core::BOOL(1)
+}
+
+/// The monitors in the order the "which screen" setting counts them: the
+/// primary one first, then the rest from left to right.
+fn monitors() -> Vec<HMONITOR> {
+    let mut list: Vec<HMONITOR> = Vec::new();
     unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let _ = EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut list as *mut _ as isize));
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let left_of = |m: &HMONITOR| {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(*m, &mut mi);
+            (mi.rcMonitor.left, mi.rcMonitor.top)
+        };
+        list.sort_by_key(|m| (*m != primary, left_of(m)));
+        if list.is_empty() {
+            list.push(primary);
+        }
+    }
+    list
+}
+
+/// Position, size and scaling of the monitor the dock should be on. A
+/// monitor number that no longer exists (unplugged screen) falls back to
+/// the primary one.
+fn target_geometry(index: usize) -> Geometry {
+    unsafe {
+        let all = monitors();
+        let hmon = *all.get(index).unwrap_or(&all[0]);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -180,6 +221,7 @@ fn primary_geometry() -> Geometry {
             right: rc.right,
             bottom: rc.bottom,
             dpi: dx,
+            hmon: hmon.0 as isize,
         }
     }
 }
@@ -197,7 +239,7 @@ fn appbar_data(hwnd: HWND) -> APPBARDATA {
 /// UI is up, reserves the dock's strip so maximised windows stop above it.
 fn layout(s: &Shared) {
     let hwnd = HWND(s.hwnd as _);
-    let g = primary_geometry();
+    let g = target_geometry(s.settings.lock().unwrap().monitor_index());
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -234,10 +276,16 @@ fn layout(s: &Shared) {
     }
     // The live glass keeps a picture of exactly the band this window covers.
     let (mon_w, mon_h) = ((g.right - g.left).max(0) as u32, (g.bottom - g.top).max(0) as u32);
-    backdrop::set_band(backdrop::Band {
+    let moved = backdrop::set_band(backdrop::Band {
         px: [0, mon_h.saturating_sub(g.win_h().max(0) as u32), mon_w, mon_h],
         scale: g.scale() as f32,
+        monitor: g.hmon,
     });
+    if moved {
+        // Capture follows the dock: stop it (off this thread, stopping
+        // waits) and the watcher starts it again on the new monitor.
+        std::thread::spawn(backdrop::stop);
+    }
 
     let changed = {
         let mut cur = s.geometry.lock().unwrap();
@@ -271,7 +319,7 @@ fn check_work_area(s: &Shared, reported: &mut bool) {
         return;
     }
     unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let hmon = HMONITOR(g.hmon as *mut std::ffi::c_void);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -680,7 +728,8 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
                 log_bottom_corner(&s);
             }
             // Resolution or scaling changed: move the window to match.
-            if primary_geometry() != *s.geometry.lock().unwrap() {
+            let wanted = target_geometry(s.settings.lock().unwrap().monitor_index());
+            if wanted != *s.geometry.lock().unwrap() {
                 let s2 = s.clone();
                 let _ = s.app.run_on_main_thread(move || layout(&s2));
                 let _ = s.app.emit("geometry", ());
@@ -688,7 +737,8 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
         }
 
         if s.ready.load(Ordering::SeqCst) {
-            let fullscreen = winlist::fullscreen_on_primary(own);
+            let on_monitor = s.geometry.lock().unwrap().hmon;
+            let fullscreen = winlist::fullscreen_on(own, on_monitor);
             if fullscreen != s.hidden_for_fullscreen.swap(fullscreen, Ordering::SeqCst) {
                 unsafe {
                     if fullscreen {
@@ -967,6 +1017,7 @@ fn settings_json(s: &Shared) -> serde_json::Value {
         "settings": current,
         "autostart": settings::autostart_enabled(),
         "live": backdrop::is_running(),
+        "monitors": monitors().len(),
         "strip_h": strip_logical(current.dock_scale()),
         "win_h": WIN_H,
         "version": env!("CARGO_PKG_VERSION"),
@@ -1237,7 +1288,7 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
         backdrop::set_quality(&s.settings.lock().unwrap().glass_quality());
         std::thread::spawn(backdrop::stop);
     }
-    if matches!(key.as_str(), "reserve_space" | "live_glass" | "ui_dock_scale" | "ui_reset") {
+    if matches!(key.as_str(), "reserve_space" | "live_glass" | "ui_dock_scale" | "ui_monitor" | "ui_reset") {
         let s2 = s.clone();
         let _ = s.app.run_on_main_thread(move || {
             layout(&s2);

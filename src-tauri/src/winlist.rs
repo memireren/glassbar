@@ -11,10 +11,9 @@ use windows::core::{BOOL, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::Foundation::{POINT, PROPERTYKEY};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
@@ -285,9 +284,9 @@ fn identify(h: HWND) -> (Ident, bool) {
     (ident, !framed)
 }
 
-/// True when the focused window covers the whole primary monitor (a game,
+/// True when the focused window covers the whole of the given monitor (a game,
 /// a fullscreen video): the dock should step aside.
-pub fn fullscreen_on_primary(own: HWND) -> bool {
+pub fn fullscreen_on(own: HWND, monitor: isize) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() || fg == own {
@@ -312,9 +311,8 @@ pub fn fullscreen_on_primary(own: HWND) -> bool {
         if IsZoomed(fg).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0 {
             return false;
         }
-        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        if mon != primary {
+        if mon.0 as isize != monitor {
             return false;
         }
         let mut mi = MONITORINFO {

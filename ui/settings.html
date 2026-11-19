@@ -206,6 +206,7 @@
 
   <section class="page" data-page="dock" hidden>
     <div class="card">
+      <div class="row"><div class="text">Pencereleri grupla<div class="sub">Açıkken bir uygulamanın tüm pencereleri tek simgede toplanır. Kapalıyken her pencere (örneğin her Excel dosyası) kendi simgesini alır.</div></div><button class="sw" data-key="ui_group_windows" aria-label="Pencereleri grupla"></button></div>
       <div class="row"><div class="text">Sabitlenmiş uygulamalar<div class="sub">Windows görev çubuğuna sabitlediklerin, açık olmasalar da görünür.</div></div><button class="sw" data-key="show_pinned" aria-label="Sabitlenmiş uygulamalar"></button></div>
       <div class="row">
         <div class="text">Gizli simgeler görünümü<div class="sub">Sol tık uygulamayı açar, sağ tık uygulamanın kendi menüsünü getirir.</div></div>
@@ -310,6 +311,12 @@
         <div class="text">Windows görev çubuğu<div class="sub">Kenarda çıksın: fare ekranın altına gelince görünür.</div></div>
         <div class="seg" data-key="taskbar_mode">
           <button data-value="hide">Tamamen gizli</button><button data-value="autohide">Kenarda çıksın</button>
+        </div>
+      </div>
+      <div class="row" id="monitor-row" hidden>
+        <div class="text">Dock'un ekranı<div class="sub">1 ana ekrandır, diğerleri soldan sağa sayılır.</div></div>
+        <div class="seg" data-key="ui_monitor" data-type="number" id="monitor-seg">
+          <button data-value="0">1</button><button data-value="1">2</button><button data-value="2">3</button><button data-value="3">4</button>
         </div>
       </div>
       <div class="row">

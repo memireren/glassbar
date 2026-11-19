@@ -307,13 +307,32 @@
   }
 
   let firstRender = true;
+  let view = []; // the app list as shown: grouped or one entry per window
   function render() {
-    const visible = apps.filter((a) => a.windows.length > 0 || (a.pinned && settings.show_pinned));
+    // With grouping off, an app with several windows gets one icon per
+    // window. Each keeps the app's real id for "open a new window".
+    view = opt('ui_group_windows')
+      ? apps
+      : apps.flatMap((a) => (a.windows.length <= 1
+        ? [a]
+        : a.windows.map((w) => ({ ...a, id: `${a.id}#${w.hwnd}`, launchId: a.id, windows: [w] }))));
+    const visible = view.filter((a) => a.windows.length > 0 || (a.pinned && settings.show_pinned));
     const seen = new Set();
     let prev = null;
 
+    // When the icons do not fit, widgets give up their place before any
+    // icon goes behind the "…" button: first Claude, then CPU / RAM.
+    const yielding = [$('claude'), $('stats')];
+    for (const el of yielding) el.classList.remove('squeezed');
+    let capacity = appCapacity();
+    for (const el of yielding) {
+      if (visible.length <= capacity) break;
+      if (el.hidden || el.classList.contains('off')) continue;
+      el.classList.add('squeezed');
+      capacity = appCapacity();
+    }
+
     // The "…" button needs a slot of its own, so one icon fewer fits.
-    const capacity = appCapacity();
     const fits = visible.length <= capacity;
     const shown = fits ? visible : visible.slice(0, Math.max(0, capacity - 1));
     overflow = fits ? [] : visible.slice(shown.length);
@@ -368,7 +387,7 @@
 
     // If the open panel belongs to an app, keep it in step or close it.
     if (panelApp) {
-      const cur = apps.find((a) => a.id === panelApp.id);
+      const cur = view.find((a) => a.id === panelApp.id);
       const present = cur && (shown.includes(cur) || overflow.includes(cur));
       if (!present || (!panelActions && cur.windows.length < 2)) closePanel();
       else if (JSON.stringify(cur.windows.map((w) => [w.hwnd, w.title, w.active])) !== panelSig) {
@@ -408,7 +427,7 @@
     closePanel();
     el.classList.add('launching');
     setTimeout(() => el.classList.remove('launching'), 2500);
-    invoke('launch', { id: app.id });
+    invoke('launch', { id: app.launchId || app.id });
   }
 
   // ------------------------------------------------------------ tooltip
@@ -775,7 +794,7 @@
 
     // Only options that move or reshape the dock need a new layout.
     const shape = JSON.stringify([scale, opt('ui_radius'), opt('ui_align'), ...Object.values(visible).map(opt),
-      opt('ui_show_date'), opt('ui_clock_seconds'), opt('ui_clock')]);
+      opt('ui_show_date'), opt('ui_clock_seconds'), opt('ui_clock'), opt('ui_group_windows')]);
     if (shape !== optionsShape) {
       optionsShape = shape;
       regionKey = '';
@@ -1144,7 +1163,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.6.3' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.7.0' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [
@@ -1169,7 +1188,7 @@
           return null;
       }
     };
-    setTimeout(() => emit('sys', { cpu: 23, mem: 61, battery_present: true, battery: 82, charging: false, volume: 40, muted: false, net: 'wifi', net_bars: 3 }), 300);
+    setTimeout(() => emit('sys', { cpu: 23, mem: 61, battery_present: true, battery: 82, charging: true, volume: 40, muted: false, net: 'wifi', net_bars: 3 }), 300);
 
     // A fake window that slides back and forth behind the dock, and a fake
     // "screen capture" of it, to exercise the live glass.

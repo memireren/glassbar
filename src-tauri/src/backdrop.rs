@@ -46,6 +46,8 @@ pub struct Band {
     pub px: [u32; 4],
     /// Monitor pixels per CSS pixel.
     pub scale: f32,
+    /// The monitor the dock is on (an HMONITOR).
+    pub monitor: isize,
 }
 
 #[derive(Default)]
@@ -132,10 +134,17 @@ pub fn set_quality(name: &str) {
 }
 
 /// Called whenever the dock window is (re)positioned.
-pub fn set_band(band: Band) {
-    if let Some(state) = STATE.get() {
-        state.store.lock().unwrap().band = Some(band);
-    }
+/// Returns true if the dock moved to another monitor while capture is
+/// running; the caller should then stop the capture so it restarts there.
+pub fn set_band(band: Band) -> bool {
+    let Some(state) = STATE.get() else { return false };
+    let moved = {
+        let mut store = state.store.lock().unwrap();
+        let moved = store.band.map(|b| b.monitor != band.monitor).unwrap_or(false);
+        store.band = Some(band);
+        moved
+    };
+    moved && is_running()
 }
 
 /// The UI's current wish: which part of the window it needs a picture of.
@@ -162,7 +171,17 @@ pub fn has_died() -> bool {
 }
 
 fn settings(pace: MinimumUpdateIntervalSettings) -> Result<Settings<(), Monitor>, String> {
-    let monitor = Monitor::primary().map_err(|e| format!("no primary monitor: {e:?}"))?;
+    // The monitor the dock is on, or the primary one before that is known.
+    let wanted = STATE
+        .get()
+        .and_then(|s| s.store.lock().unwrap().band)
+        .map(|b| b.monitor)
+        .unwrap_or(0);
+    let monitor = if wanted != 0 {
+        Monitor::from_raw_hmonitor(wanted as *mut std::ffi::c_void)
+    } else {
+        Monitor::primary().map_err(|e| format!("no primary monitor: {e:?}"))?
+    };
     Ok(Settings::new(
         monitor,
         CursorCaptureSettings::WithoutCursor,

@@ -78,6 +78,16 @@ impl Settings {
             .clamp(0.8, 1.5)
     }
 
+    /// Which monitor the dock sits on: 0 = the primary one, then the
+    /// others from left to right.
+    pub fn monitor_index(&self) -> usize {
+        self.ui
+            .get("ui_monitor")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(7) as usize
+    }
+
     pub fn glass_quality(&self) -> String {
         self.ui
             .get("ui_glass_quality")
