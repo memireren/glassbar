@@ -74,9 +74,14 @@
   // while the dock animates.
   // Live pictures are only worth capturing when the shader will draw
   // them: live glass on, a glass theme, and WebGL working.
-  const liveWanted = () => !!settings.live_glass && settings.theme !== 'midnight' && Glass.ok;
+  // A dock on another screen (see sync_extras in dock.rs): it has no app
+  // icons, and no live glass: the screen capture follows the main dock.
+  // (In the browser preview: open the page with ?secondary to see one.)
+  const SECONDARY = !!window.__GLASSBAR_SECONDARY || (!window.__TAURI__ && location.search.includes('secondary'));
+  const liveWanted = () => !SECONDARY && !!settings.live_glass && settings.theme !== 'midnight' && Glass.ok;
 
   function syncBackdropRect(shapes) {
+    if (SECONDARY) return; // the capture belongs to the main dock
     let rect = { x: 0, y: 0, w: 0, h: 0 }; // empty = "nothing wanted"
     if (liveWanted()) {
       const d = shapes[0]; // the dock
@@ -1052,7 +1057,7 @@
     tick();
     setInterval(tick, 1000);
 
-    await listen('state', (e) => { apps = e.payload; render(); });
+    await listen('state', (e) => { if (!SECONDARY) { apps = e.payload; render(); } });
     await listen('sys', (e) => applySys(e.payload));
     await listen('wallpaper', (e) => applyWall(e.payload));
     await listen('geometry', () => { regionKey = ''; pulse(800); });
@@ -1066,7 +1071,7 @@
     applySettings(await invoke('ready'));
     syncRegions();
 
-    apps = await invoke('get_state');
+    if (!SECONDARY) apps = await invoke('get_state');
     render();
     applyWall(await invoke('get_wallpaper'));
     claude = (await invoke('get_claude')) || claude;
@@ -1163,7 +1168,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.7.0' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.8.0' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [

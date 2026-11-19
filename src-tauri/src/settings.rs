@@ -88,6 +88,14 @@ impl Settings {
             .min(7) as usize
     }
 
+    /// Also show a dock (without app icons) on every other monitor.
+    pub fn all_monitors(&self) -> bool {
+        self.ui
+            .get("ui_all_monitors")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
     pub fn glass_quality(&self) -> String {
         self.ui
             .get("ui_glass_quality")

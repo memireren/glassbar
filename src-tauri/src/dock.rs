@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, UnhookWindowsHookEx, HHOOK, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, GetClientRect, GetWindowThreadProcessId, ShowWindowAsync, MSLLHOOKSTRUCT, PostThreadMessageW, UnhookWindowsHookEx, HHOOK, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
@@ -114,9 +114,25 @@ pub struct RectIn {
     r: f64,
 }
 
+/// A second dock on another monitor. It shows the buttons, widgets and
+/// clock but no app icons: those stay on the main dock.
+struct Extra {
+    label: String,
+    hwnd: isize,
+    /// The monitor it belongs to (an HMONITOR).
+    monitor: isize,
+    geometry: Geometry,
+    appbar: bool,
+    hidden_for_fullscreen: bool,
+}
+
 pub struct Shared {
     app: AppHandle,
     hwnd: isize,
+    extras: Mutex<Vec<Extra>>,
+    extra_counter: AtomicU32,
+    /// Labels of the dock windows that have a list open.
+    outside_watchers: Mutex<std::collections::HashSet<String>>,
     own_pid: u32,
     /// The UI has loaded and asked to be shown.
     ready: AtomicBool,
@@ -197,9 +213,13 @@ fn monitors() -> Vec<HMONITOR> {
 /// monitor number that no longer exists (unplugged screen) falls back to
 /// the primary one.
 fn target_geometry(index: usize) -> Geometry {
+    let all = monitors();
+    geometry_of(*all.get(index).unwrap_or(&all[0]))
+}
+
+/// Position, size and scaling of one monitor.
+fn geometry_of(hmon: HMONITOR) -> Geometry {
     unsafe {
-        let all = monitors();
-        let hmon = *all.get(index).unwrap_or(&all[0]);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -341,7 +361,12 @@ fn check_work_area(s: &Shared, reported: &mut bool) {
 /// Clips the window to the given rounded rectangles. Everything outside
 /// them is neither drawn nor clickable.
 fn apply_regions(s: &Shared, rects: &[RectIn]) {
-    let hwnd = HWND(s.hwnd as _);
+    let dock_scale = s.settings.lock().unwrap().dock_scale();
+    apply_regions_to(HWND(s.hwnd as _), rects, dock_scale);
+}
+
+/// The same for any dock window (the main one or one on another monitor).
+fn apply_regions_to(hwnd: HWND, rects: &[RectIn], dock_scale: f64) {
     unsafe {
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
@@ -363,15 +388,192 @@ fn apply_regions(s: &Shared, rects: &[RectIn]) {
         }
         if count == 0 {
             // Never leave the tall invisible window fully clickable: fall
-            // back to just the reserved strip.
-            let g = *s.geometry.lock().unwrap();
-            let dock_scale = s.settings.lock().unwrap().dock_scale();
-            let strip = CreateRectRgn(0, g.win_h() - g.strip_h(dock_scale), g.right - g.left, g.win_h());
+            // back to just the reserved strip at its bottom.
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let strip_h = (strip_logical(dock_scale) * scale).round() as i32;
+            let strip = CreateRectRgn(0, (client.bottom - strip_h).max(0), client.right, client.bottom);
             CombineRgn(Some(total), Some(total), Some(strip), RGN_OR);
             let _ = DeleteObject(strip.into());
         }
         // The system owns `total` from here on.
         SetWindowRgn(hwnd, Some(total), true);
+    }
+}
+
+// ------------------------------------------- docks on other monitors
+
+/// Places one extra dock on its monitor and reserves (or releases) its
+/// strip. Runs on the UI thread.
+fn layout_extra(s: &Shared, label: &str) {
+    let (reserve, dock_scale) = {
+        let st = s.settings.lock().unwrap();
+        (st.reserve_space, st.dock_scale())
+    };
+    let mut extras = s.extras.lock().unwrap();
+    let Some(e) = extras.iter_mut().find(|e| e.label == label) else { return };
+    let hwnd = HWND(e.hwnd as _);
+    let g = geometry_of(HMONITOR(e.monitor as *mut std::ffi::c_void));
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            g.left,
+            g.bottom - g.win_h(),
+            g.right - g.left,
+            g.win_h(),
+            SWP_NOACTIVATE,
+        );
+    }
+    let mut abd = appbar_data(hwnd);
+    if reserve && !s.cleaned.load(Ordering::SeqCst) {
+        if !e.appbar {
+            taskbar::appbar_message(ABM_NEW, &mut abd);
+            e.appbar = true;
+        }
+        abd.uEdge = ABE_BOTTOM;
+        abd.rc = RECT {
+            left: g.left,
+            top: g.bottom - g.strip_h(dock_scale),
+            right: g.right,
+            bottom: g.bottom,
+        };
+        taskbar::appbar_message(ABM_SETPOS, &mut abd);
+    } else if e.appbar {
+        taskbar::appbar_message(ABM_REMOVE, &mut abd);
+        e.appbar = false;
+    }
+    e.geometry = g;
+}
+
+/// Opens, moves and closes the extra docks so that there is exactly one
+/// on every monitor other than the main dock's (when that setting is on).
+/// Called from the watcher thread every few seconds.
+///
+/// The `extras` lock is never held while a window is being created or
+/// closed: both wait for the UI thread, which may itself want that lock.
+fn sync_extras(s: &Arc<Shared>) {
+    if !s.ready.load(Ordering::SeqCst) || s.cleaned.load(Ordering::SeqCst) {
+        return;
+    }
+    let (all, dock_scale) = {
+        let st = s.settings.lock().unwrap();
+        (st.all_monitors(), st.dock_scale())
+    };
+    let main = s.geometry.lock().unwrap().hmon;
+    let wanted: Vec<isize> = if all {
+        monitors().iter().map(|m| m.0 as isize).filter(|m| *m != main).collect()
+    } else {
+        Vec::new()
+    };
+
+    // Close docks whose monitor is gone or no longer wanted.
+    let closing: Vec<Extra> = {
+        let mut extras = s.extras.lock().unwrap();
+        let (keep, drop): (Vec<Extra>, Vec<Extra>) =
+            std::mem::take(&mut *extras).into_iter().partition(|e| wanted.contains(&e.monitor));
+        *extras = keep;
+        drop
+    };
+    for e in closing {
+        if e.appbar {
+            let mut abd = appbar_data(HWND(e.hwnd as _));
+            taskbar::appbar_message(ABM_REMOVE, &mut abd);
+        }
+        if let Some(w) = s.app.get_webview_window(&e.label) {
+            let _ = w.close();
+        }
+        s.outside_watchers.lock().unwrap().remove(&e.label);
+        util::log(format!("extra dock {} closed", e.label));
+    }
+
+    // Open one where a wanted monitor has none.
+    for monitor in &wanted {
+        if s.extras.lock().unwrap().iter().any(|e| e.monitor == *monitor) {
+            continue;
+        }
+        let label = format!("dock-{}", s.extra_counter.fetch_add(1, Ordering::SeqCst));
+        let built = tauri::WebviewWindowBuilder::new(&s.app, &label, tauri::WebviewUrl::App("index.html".into()))
+            .title("GlassBar")
+            // Tells the page it is a secondary dock: no app icons.
+            .initialization_script("window.__GLASSBAR_SECONDARY = true;")
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
+            .visible(false)
+            .focused(false)
+            .drag_and_drop(false)
+            .inner_size(800.0, WIN_H)
+            .build();
+        let hwnd = match built.and_then(|w| w.hwnd()) {
+            Ok(h) => h.0 as isize,
+            Err(e) => {
+                util::log(format!("extra dock: could not create a window: {}", e));
+                continue;
+            }
+        };
+        s.extras.lock().unwrap().push(Extra {
+            label: label.clone(),
+            hwnd,
+            monitor: *monitor,
+            geometry: Geometry::default(),
+            appbar: false,
+            hidden_for_fullscreen: false,
+        });
+        // The rest must happen on the window's own thread.
+        let s2 = s.clone();
+        let _ = s.app.run_on_main_thread(move || {
+            let h = HWND(hwnd as _);
+            ensure_styles(h);
+            unsafe {
+                let _ = SetWindowSubclass(h, Some(subclass_proc), 1, 0);
+            }
+            layout_extra(&s2, &label);
+            apply_regions_to(h, &[], dock_scale);
+            unsafe {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+            util::log(format!("extra dock {} opened", label));
+        });
+    }
+
+    // Keep the existing ones in place, and out of the way of fullscreen apps.
+    let mut moved: Vec<String> = Vec::new();
+    {
+        let mut extras = s.extras.lock().unwrap();
+        for e in extras.iter_mut() {
+            let now = geometry_of(HMONITOR(e.monitor as *mut std::ffi::c_void));
+            if e.geometry != Geometry::default() && now != e.geometry {
+                moved.push(e.label.clone());
+            }
+            let h = HWND(e.hwnd as _);
+            let fullscreen = winlist::fullscreen_on(h, e.monitor);
+            if fullscreen != e.hidden_for_fullscreen {
+                e.hidden_for_fullscreen = fullscreen;
+                // Async: this thread holds the `extras` lock, and the
+                // window's own thread may be waiting for it.
+                unsafe {
+                    let _ = ShowWindowAsync(h, if fullscreen { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                }
+            }
+        }
+    }
+    for label in moved {
+        let s2 = s.clone();
+        let _ = s.app.run_on_main_thread(move || layout_extra(&s2, &label));
+    }
+}
+
+/// Lays every extra dock out again (dock size or "reserve space" changed).
+fn relayout_extras(s: &Arc<Shared>) {
+    let labels: Vec<String> = s.extras.lock().unwrap().iter().map(|e| e.label.clone()).collect();
+    for label in labels {
+        layout_extra(s, &label);
     }
 }
 
@@ -469,9 +671,27 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code >= 0 && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) {
         if let Some(s) = SHARED.get() {
             let at = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
-            let root = GetAncestor(WindowFromPoint(at), GA_ROOT);
-            if root.0 as isize != s.hwnd {
-                let _ = s.app.emit("outside_click", ());
+            // Every dock except the one that was pressed hears about it,
+            // so a list open on one screen closes when the dock on
+            // another screen is used. Never wait for the lock in here: a
+            // slow mouse hook makes the pointer stutter.
+            let root = GetAncestor(WindowFromPoint(at), GA_ROOT).0 as isize;
+            match s.extras.try_lock() {
+                Ok(extras) => {
+                    if root != s.hwnd {
+                        let _ = s.app.emit_to("dock", "outside_click", ());
+                    }
+                    for e in extras.iter().filter(|e| e.hwnd != root) {
+                        let _ = s.app.emit_to(e.label.as_str(), "outside_click", ());
+                    }
+                }
+                Err(_) => {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(HWND(root as _), Some(&mut pid));
+                    if pid != s.own_pid {
+                        let _ = s.app.emit("outside_click", ());
+                    }
+                }
             }
         }
     }
@@ -580,6 +800,10 @@ unsafe extern "system" fn subclass_proc(
                 util::log("explorer restarted: re-registering the dock strip");
                 s.appbar_registered.store(false, Ordering::SeqCst);
                 layout(s);
+                for e in s.extras.lock().unwrap().iter_mut() {
+                    e.appbar = false;
+                }
+                relayout_extras(s);
                 taskbar::ensure();
             }
         }
@@ -723,6 +947,7 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
             taskbar::ensure();
             ensure_styles(own);
             check_work_area(&s, &mut work_area_reported);
+            sync_extras(&s);
             if diag_left > 0 && s.ready.load(Ordering::SeqCst) {
                 diag_left -= 1;
                 log_bottom_corner(&s);
@@ -899,6 +1124,9 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let s = Arc::new(Shared {
         app: app.handle().clone(),
         hwnd: hwnd.0 as isize,
+        extras: Mutex::new(Vec::new()),
+        extra_counter: AtomicU32::new(0),
+        outside_watchers: Mutex::new(Default::default()),
         own_pid: unsafe { GetCurrentProcessId() },
         ready: AtomicBool::new(false),
         cleaned: AtomicBool::new(false),
@@ -1000,6 +1228,13 @@ pub fn cleanup() {
                 let mut abd = appbar_data(HWND(s.hwnd as _));
                 taskbar::appbar_message(ABM_REMOVE, &mut abd);
             }
+            for e in s.extras.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+                if e.appbar {
+                    let mut abd = appbar_data(HWND(e.hwnd as _));
+                    taskbar::appbar_message(ABM_REMOVE, &mut abd);
+                    e.appbar = false;
+                }
+            }
             taskbar::restore();
         }
         None => {
@@ -1027,8 +1262,13 @@ fn settings_json(s: &Shared) -> serde_json::Value {
 /// The UI calls this once it has loaded. Only now is the real taskbar
 /// hidden and the dock shown: if the UI never loads, Windows stays as is.
 #[tauri::command]
-pub fn ready(app: AppHandle) -> serde_json::Value {
+pub fn ready(app: AppHandle, window: tauri::WebviewWindow) -> serde_json::Value {
     let Some(s) = shared() else { return serde_json::Value::Null };
+    // A dock on another monitor only needs the settings: the taskbar and
+    // its own position are handled by sync_extras.
+    if window.label() != "dock" {
+        return settings_json(&s);
+    }
     let first = !s.ready.swap(true, Ordering::SeqCst);
     let mode = s.settings.lock().unwrap().taskbar_mode.clone();
     let s2 = s.clone();
@@ -1051,9 +1291,19 @@ pub fn ready(app: AppHandle) -> serde_json::Value {
 }
 
 #[tauri::command]
-pub fn set_regions(app: AppHandle, rects: Vec<RectIn>) {
+pub fn set_regions(app: AppHandle, window: tauri::WebviewWindow, rects: Vec<RectIn>) {
     let Some(s) = shared() else { return };
-    let _ = app.run_on_main_thread(move || apply_regions(&s, &rects));
+    // Each dock window reports its own shape.
+    let Ok(hwnd) = window.hwnd() else { return };
+    let hwnd = hwnd.0 as isize;
+    let _ = app.run_on_main_thread(move || {
+        if hwnd == s.hwnd {
+            apply_regions(&s, &rects);
+        } else {
+            let dock_scale = s.settings.lock().unwrap().dock_scale();
+            apply_regions_to(HWND(hwnd as _), &rects, dock_scale);
+        }
+    });
 }
 
 #[tauri::command]
@@ -1149,7 +1399,20 @@ pub fn volume_mute() -> Option<(i32, bool)> {
 /// can close. The hook behind that is removed again afterwards, because a
 /// mouse hook costs a little on every mouse move system-wide.
 #[tauri::command]
-pub fn watch_outside(on: bool) {
+pub fn watch_outside(window: tauri::WebviewWindow, on: bool) {
+    // Each dock asks for itself; the hook stays while any of them wants it.
+    let on = match shared() {
+        Some(s) => {
+            let mut watchers = s.outside_watchers.lock().unwrap();
+            if on {
+                watchers.insert(window.label().to_string());
+            } else {
+                watchers.remove(window.label());
+            }
+            !watchers.is_empty()
+        }
+        None => on,
+    };
     let thread = HOOK_THREAD.load(Ordering::SeqCst);
     if thread != 0 {
         unsafe {
@@ -1288,10 +1551,14 @@ pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
         backdrop::set_quality(&s.settings.lock().unwrap().glass_quality());
         std::thread::spawn(backdrop::stop);
     }
-    if matches!(key.as_str(), "reserve_space" | "live_glass" | "ui_dock_scale" | "ui_monitor" | "ui_reset") {
+    if matches!(
+        key.as_str(),
+        "reserve_space" | "live_glass" | "ui_dock_scale" | "ui_monitor" | "ui_all_monitors" | "ui_reset"
+    ) {
         let s2 = s.clone();
         let _ = s.app.run_on_main_thread(move || {
             layout(&s2);
+            relayout_extras(&s2);
             set_capture_exclusion(&s2);
         });
         wake();

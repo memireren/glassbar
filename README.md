@@ -13,6 +13,7 @@ Windows 11 için cam görünümlü, kendi yazdığımız görev çubuğu (dock).
 - Aynı uygulamanın pencereleri tek simgede toplanır; ayarlardan gruplama kapatılırsa her pencere kendi simgesini alır.
 - Yer daraldığında önce Claude, sonra CPU / RAM widget'ı kendiliğinden gizlenir; yer açılınca geri gelir.
 - Birden fazla ekran varsa dock'un hangi ekranda duracağı ayarlardan seçilir.
+- "Diğer ekranlarda da göster" açılırsa öbür ekranlara da bir dock gelir; uygulama simgeleri yalnızca seçilen ekranda durur.
 - Uygulamalar dock'a sığmayınca son ikonun sağında "…" düğmesi belirir; sığmayanlar yukarı açılan listede durur.
 - Sağ tık (dock'un boş yeri): kısa menü (Görev Yöneticisi, masaüstünü göster, GlassBar ayarları, kapat). Ayarlar ayrı bir pencerede açılır.
 - Arka plan uygulamaları listesi ayarlardan "yalnızca simgeler" görünümüne alınabilir.
@@ -83,7 +84,7 @@ Günlük dosyası: `%APPDATA%\com.glassbar.dock\glassbar.log`. Bir şey çalış
 - **Ekran görüntüleri:** canlı cam, kendi görüntüsünü yakalamamak için dock'u ekran yakalamadan gizler. PrtSc ya da Win+Shift+S tuşlarına basıldığında ve Ekran Alıntısı Aracı, ShareX gibi bir araç öndeyken bu gizleme geçici olarak kaldırılır, yani dock ekran görüntüsünde çıkar (cam o sırada son görüntüsünde durur). Başka yollarla başlatılan kayıtlarda (OBS, Teams ekran paylaşımı) dock görünmez; görünmesi için "Canlı cam"ı kapat.
 - Canlı cam, ekranda bir şey hareket ettiği sürece biraz işlemci kullanır; ekran durgunken hiç çalışmaz. Windows 11 gerektirir; başlatılamazsa cam duvar kağıdına döner.
 - "Tamamen gizli" modda Windows'un bildirim alanı simgelerine (saat yanındaki küçük simgeler) ulaşılamaz. "Kenarda çıksın" modunda fare ekranın altına gelince Windows görev çubuğu çıkar.
-- Dock yalnızca ana ekranda görünür.
+- Öbür ekranlardaki dock'larda uygulama simgeleri ve canlı cam yoktur (cam orada duvar kağıdını kullanır).
 - Yönetici olarak çalışan pencereleri küçültemeyebilir (yönetici izni olmadığı için).
 - Sabitlenmiş uygulamaların sırası Windows'takiyle birebir aynı olmayabilir.
 
