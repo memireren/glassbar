@@ -38,6 +38,7 @@ Görünüm seçeneklerinin listesi ve varsayılanları `ui/options.js` içindedi
 - Windows ile birlikte başlar (ayarlardan kapatılabilir).
 - Yeni sürüm çıkınca dock'ta mavi bir ok belirir; tıklayınca indirme sayfası açılır.
 - Tam ekran oyun veya video açılınca kendini gizler.
+- Bir pencere dikkat istediğinde (Windows'ta görev çubuğu düğmesinin yanıp sönmesi) simgesi turuncu vurgulanır; programın simgesine koyduğu rozet (Outlook zarfı, Teams sayısı) ve pencere başlığındaki okunmamış sayısı ("(3) WhatsApp") simgenin üstünde görünür. Rozetler, GlassBar'dan sonra başlatılan programlardan gelir.
 
 ### Claude kullanımı
 

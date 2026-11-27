@@ -1,6 +1,6 @@
 [package]
 name = "glassbar"
-version = "0.8.0"
+version = "0.8.1"
 description = "A glass dock that replaces the Windows taskbar"
 edition = "2021"
 

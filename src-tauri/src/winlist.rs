@@ -47,6 +47,24 @@ pub struct WinEntry {
     pub title: String,
     pub active: bool,
     pub minimized: bool,
+    /// The window is asking for attention (its taskbar button would flash).
+    pub flash: bool,
+    /// The program put a badge on its taskbar icon; `overlay` is its picture.
+    pub badge: bool,
+    pub overlay: Option<String>,
+    /// An unread count at the start of the title, as in "(3) WhatsApp".
+    pub count: u32,
+}
+
+/// The number in a title that starts with "(3)" or "(99+)", else 0.
+fn title_count(title: &str) -> u32 {
+    let Some(rest) = title.trim_start().strip_prefix('(') else { return 0 };
+    let Some(end) = rest.find(')') else { return 0 };
+    let inner = rest[..end].trim_end_matches('+');
+    if inner.is_empty() || inner.len() > 4 || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    inner.parse().unwrap_or(0)
 }
 
 #[derive(Serialize, Clone)]
@@ -581,11 +599,17 @@ impl Tracker {
             if !apps[i].pinned && !self.app_order.contains(&ident.id) {
                 self.app_order.push(ident.id.clone());
             }
+            let title = window_title(h);
+            let (flash, badge, overlay) = crate::tray_host::attention(key, key == active);
             apps[i].windows.push(WinEntry {
                 hwnd: key as i64,
-                title: window_title(h),
+                count: title_count(&title),
+                title,
                 active: key == active,
                 minimized: unsafe { IsIconic(h).as_bool() },
+                flash,
+                badge,
+                overlay,
             });
         }
 

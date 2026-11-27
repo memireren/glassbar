@@ -96,8 +96,19 @@ pub fn open(target: &str) {
     if target.is_empty() {
         return;
     }
+    // On a thread of its own: starting a program can take seconds, and
+    // the shell wants a thread set up for it (a COM apartment).
+    let target = target.to_string();
+    std::thread::spawn(move || open_now(&target));
+}
+
+fn open_now(target: &str) {
     let wtarget = util::wide(target);
     unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
         let res = ShellExecuteW(
             None,
             w!("open"),

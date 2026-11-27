@@ -203,7 +203,7 @@
   function createCell(app) {
     const el = document.createElement('button');
     el.className = 'app';
-    el.innerHTML = '<span class="letter"></span><img alt="" hidden><span class="inds"></span>';
+    el.innerHTML = '<span class="letter"></span><img alt="" hidden><span class="badge" hidden></span><span class="inds"></span>';
     el.addEventListener('animationend', (e) => {
       if (e.animationName === 'app-in') el.classList.add('settled');
     });
@@ -251,6 +251,31 @@
     const want = Math.min(n, 3);
     while (inds.children.length < want) inds.appendChild(document.createElement('i'));
     while (inds.children.length > want) inds.lastChild.remove();
+
+    // What the Windows taskbar would show on the app's button: the
+    // program's own badge picture (Outlook's envelope, Teams' count), an
+    // unread count from the window title, or a dot when a window flashes.
+    const badge = el.querySelector('.badge');
+    const note = opt('ui_show_badges') ? attentionOf(app) : null;
+    el.classList.toggle('attention', !!(note && note.flash));
+    badge.hidden = !note;
+    if (note) {
+      badge.className = `badge ${note.kind}`;
+      badge.textContent = note.kind === 'num' ? (note.count > 99 ? '99+' : String(note.count)) : '';
+      badge.style.backgroundImage = note.kind === 'pic' ? `url("${note.overlay}")` : '';
+    }
+  }
+
+  // null when none of the app's windows wants attention.
+  function attentionOf(app) {
+    const ws = app.windows;
+    const flash = ws.some((w) => w.flash);
+    const withPic = ws.find((w) => w.overlay);
+    const count = ws.reduce((sum, w) => sum + (w.count || 0), 0);
+    if (withPic) return { kind: 'pic', overlay: withPic.overlay, flash };
+    if (count > 0) return { kind: 'num', count, flash };
+    if (flash || ws.some((w) => w.badge)) return { kind: 'dot', flash };
+    return null;
   }
 
   // ------------------------------------------------ apps that do not fit
@@ -372,6 +397,7 @@
     if (overflow.length) {
       if (appsEl.lastElementChild !== moreBtn) appsEl.appendChild(moreBtn);
       moreBtn.classList.toggle('active', overflow.some((a) => a.windows.some((w) => w.active)));
+      moreBtn.classList.toggle('attention', opt('ui_show_badges') && overflow.some((a) => { const n = attentionOf(a); return n && n.flash; }));
       // One marker if anything behind the button is running.
       const inds = moreBtn.querySelector('.inds');
       const want = overflow.some((a) => a.windows.length) ? 1 : 0;
@@ -1135,11 +1161,11 @@
       { id: 'explorer', name: 'Dosya Gezgini', pinned: true, icon: 'explorer', windows: [win('İndirilenler')] },
       { id: 'edge', name: 'Microsoft Edge', pinned: true, icon: 'edge', windows: [win('GitHub - Microsoft Edge', true), win('Yeni sekme - Microsoft Edge')] },
       { id: 'mail', name: 'Posta', pinned: true, icon: 'mail', windows: [] },
-      { id: 'code', name: 'Code', pinned: false, icon: 'code', windows: [win('dock.rs - glassbar - Visual Studio Code')] },
+      { id: 'code', name: 'Code', pinned: false, icon: 'code', windows: [{ ...win('dock.rs - glassbar - Visual Studio Code'), count: 3 }] },
       { id: 'noicon', name: 'Notlar', pinned: false, icon: '', windows: [win('Notlar', false, true)] },
     ];
     const extra = [
-      { id: 'term', name: 'Terminal', pinned: false, icon: 'term', windows: [win('PowerShell')] },
+      { id: 'term', name: 'Terminal', pinned: false, icon: 'term', windows: [{ ...win('PowerShell'), flash: true }] },
       { id: 'music', name: 'Müzik', pinned: false, icon: 'music', windows: [win('Şimdi çalıyor')] },
     ];
     const now = Math.floor(Date.now() / 1000);
@@ -1168,7 +1194,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.8.0' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.8.1' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [

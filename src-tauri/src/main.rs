@@ -26,6 +26,12 @@ mod winlist;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--watch-launch") {
+        if let Some(pid) = args.get(i + 1).and_then(|p| p.parse::<u32>().ok()) {
+            guard::launch_watchdog(pid);
+        }
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--watch") {
         if let Some(pid) = args.get(i + 1).and_then(|p| p.parse::<u32>().ok()) {
             guard::watch(pid);

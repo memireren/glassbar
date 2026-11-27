@@ -26,7 +26,7 @@ use std::sync::Mutex;
 
 use base64::Engine;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -35,7 +35,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, DrawIconEx,
-    GetCursorPos, GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindow, PostMessageW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetPropW, GetWindowRect, SetPropW, WM_USER, GetWindowThreadProcessId, IsWindow, PostMessageW,
     RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW, SetTimer,
     SetWindowPos, TranslateMessage, DI_NORMAL, HICON, HWND_BOTTOM, HWND_BROADCAST, HWND_TOPMOST, MSG, SWP_NOMOVE, SWP_NOSIZE,
     SMTO_ABORTIFHUNG, SWP_NOACTIVATE, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK,
@@ -126,6 +126,65 @@ pub fn with_real_taskbar<T>(f: impl FnOnce() -> T) -> T {
     }
     STEPPED_ASIDE.store(false, Ordering::SeqCst);
     result
+}
+
+// --------------------------------------------- windows asking for attention
+
+/// What the Windows taskbar would show on a window's button: the orange
+/// "look at me" flash, and the small picture programs put on their icon
+/// (Outlook's envelope, the unread count of Teams).
+struct Attention {
+    hwnd: isize,
+    flashing: bool,
+    /// The program set an overlay picture...
+    badge: bool,
+    /// ...and this is it, when it could be read.
+    overlay: Option<String>,
+}
+
+static ATTENTION: Mutex<Vec<Attention>> = Mutex::new(Vec::new());
+static OVERLAY_LOGGED: AtomicBool = AtomicBool::new(false);
+
+// Shell-hook codes (wParam of the "SHELLHOOK" message; lParam = window).
+const HSHELL_WINDOWDESTROYED: u32 = 2;
+const HSHELL_WINDOWACTIVATED: u32 = 4;
+const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
+const HSHELL_FLASH: u32 = 0x8006;
+/// ITaskbarList3::SetOverlayIcon as it reaches the taskbar: wParam = the
+/// window, lParam = the icon (0 removes it). The other ITaskbarList
+/// requests arrive as neighbouring numbers.
+const TB_SET_OVERLAY: u32 = WM_USER + 79;
+const TB_FIRST: u32 = WM_USER + 40;
+const TB_LAST: u32 = WM_USER + 120;
+
+fn with_attention(hwnd: isize, change: impl FnOnce(&mut Attention)) {
+    let mut all = ATTENTION.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match all.iter().position(|a| a.hwnd == hwnd) {
+        Some(i) => i,
+        None => {
+            all.push(Attention { hwnd, flashing: false, badge: false, overlay: None });
+            all.len() - 1
+        }
+    };
+    change(&mut all[at]);
+    if !all[at].flashing && !all[at].badge {
+        all.swap_remove(at);
+    }
+}
+
+/// (flashing, has a badge, the badge's picture) for one window. A window
+/// that has focus stops flashing, as its taskbar button would.
+pub fn attention(hwnd: isize, active: bool) -> (bool, bool, Option<String>) {
+    let mut all = ATTENTION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = all.iter().position(|a| a.hwnd == hwnd) else { return (false, false, None) };
+    if active {
+        all[at].flashing = false;
+    }
+    let found = (all[at].flashing, all[at].badge, all[at].overlay.clone());
+    if !found.0 && !found.1 {
+        all.swap_remove(at);
+    }
+    found
 }
 
 fn icons() -> std::sync::MutexGuard<'static, Vec<Icon>> {
@@ -365,12 +424,58 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         // activated top-level windows: exactly what the dock's app list
         // needs, and far cheaper than watching every object on the system.
         m if m != 0 && m == SHELL_HOOK.load(Ordering::SeqCst) => {
+            let target = lparam.0;
+            match wparam.0 as u32 {
+                HSHELL_FLASH if target != 0 && GetForegroundWindow().0 as isize != target => {
+                    with_attention(target, |a| a.flashing = true);
+                }
+                HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED if target != 0 => {
+                    with_attention(target, |a| a.flashing = false);
+                }
+                HSHELL_WINDOWDESTROYED => {
+                    ATTENTION.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a.hwnd != target);
+                }
+                _ => {}
+            }
             crate::dock::wake();
+            LRESULT(0)
+        }
+        // What programs tell the taskbar about their buttons. Programs
+        // find these through the "TaskbandHWND" property set in `run`.
+        m if (TB_FIRST..=TB_LAST).contains(&m) => {
+            if m == TB_SET_OVERLAY && wparam.0 != 0 {
+                let target = wparam.0 as isize;
+                let picture = if lparam.0 != 0 {
+                    icon_pixels(HICON(lparam.0 as *mut c_void)).and_then(|px| png_of(&px))
+                } else {
+                    None
+                };
+                let badge = lparam.0 != 0;
+                with_attention(target, |a| {
+                    a.badge = badge;
+                    a.overlay = picture;
+                });
+                if !OVERLAY_LOGGED.swap(true, Ordering::SeqCst) {
+                    util::log("tray host: programs are reporting icon badges");
+                }
+                crate::dock::wake();
+            }
+            // Explorer's own taskbar should know too, for when it is back.
+            if let Some(real) = taskbar::real_tray() {
+                let band = GetPropW(real, w!("TaskbandHWND"));
+                if !band.0.is_null() {
+                    let _ = PostMessageW(Some(HWND(band.0)), m, wparam, lparam);
+                }
+            }
             LRESULT(0)
         }
         WM_TIMER => {
             stay_in_front(hwnd);
             icons().retain(|i| IsWindow(Some(HWND(i.hwnd as *mut c_void))).as_bool());
+            ATTENTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|a| IsWindow(Some(HWND(a.hwnd as *mut c_void))).as_bool());
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -434,6 +539,9 @@ pub fn run() {
             return;
         };
         HOST.store(hwnd.0 as isize, Ordering::SeqCst);
+        // Programs look this property up on the taskbar to learn where to
+        // send badge and progress updates for their buttons: to us.
+        let _ = SetPropW(hwnd, w!("TaskbandHWND"), Some(HANDLE(hwnd.0)));
         stay_in_front(hwnd);
         SetTimer(Some(hwnd), 1, 2000, None);
 

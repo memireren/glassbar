@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, GetClientRect, GetWindowThreadProcessId, ShowWindowAsync, MSLLHOOKSTRUCT, PostThreadMessageW, UnhookWindowsHookEx, HHOOK, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, GetClientRect, GetWindowThreadProcessId, ShowWindowAsync, PeekMessageW, PM_NOREMOVE, MSLLHOOKSTRUCT, PostThreadMessageW, UnhookWindowsHookEx, HHOOK, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
@@ -166,6 +166,30 @@ fn shared() -> Option<Arc<Shared>> {
     SHARED.get().cloned()
 }
 
+/// Runs `job` on the one thread that talks to Explorer about the dock's
+/// reserved strip, in the order the jobs were given.
+///
+/// Such a request waits for Explorer, and Explorer in turn may wait for
+/// the dock's window to answer a message. If the window's own thread made
+/// the request while another thread held a lock it needed (or the other
+/// way round), the three waited for each other for ever: the dock stayed
+/// on screen but "Settings" and "Quit" did nothing. So the window's thread
+/// never talks to Explorer itself; it hands the request over and goes on.
+fn on_shell_thread(job: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static JOBS: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    let tx = JOBS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        Mutex::new(tx)
+    });
+    let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Box::new(job));
+}
+
 /// Asks the watcher thread to refresh the window list now.
 pub fn wake() {
     if let Some(s) = SHARED.get() {
@@ -275,23 +299,32 @@ fn layout(s: &Shared) {
                 let st = s.settings.lock().unwrap();
                 (st.reserve_space, st.dock_scale())
             };
-            let mut abd = appbar_data(hwnd);
-            if reserve {
-                if !s.appbar_registered.swap(true, Ordering::SeqCst) {
-                    let ok = taskbar::appbar_message(ABM_NEW, &mut abd);
-                    util::log(format!("appbar: registered with Windows -> {}", ok));
+            let rc = RECT {
+                left: g.left,
+                top: g.bottom - g.strip_h(dock_scale),
+                right: g.right,
+                bottom: g.bottom,
+            };
+            let raw = s.hwnd;
+            // Not on this thread: see on_shell_thread.
+            on_shell_thread(move || {
+                let Some(s) = shared() else { return };
+                if s.cleaned.load(Ordering::SeqCst) {
+                    return;
                 }
-                abd.uEdge = ABE_BOTTOM;
-                abd.rc = RECT {
-                    left: g.left,
-                    top: g.bottom - g.strip_h(dock_scale),
-                    right: g.right,
-                    bottom: g.bottom,
-                };
-                taskbar::appbar_message(ABM_SETPOS, &mut abd);
-            } else if s.appbar_registered.swap(false, Ordering::SeqCst) {
-                taskbar::appbar_message(ABM_REMOVE, &mut abd);
-            }
+                let mut abd = appbar_data(HWND(raw as _));
+                if reserve {
+                    if !s.appbar_registered.swap(true, Ordering::SeqCst) {
+                        let ok = taskbar::appbar_message(ABM_NEW, &mut abd);
+                        util::log(format!("appbar: registered with Windows -> {}", ok));
+                    }
+                    abd.uEdge = ABE_BOTTOM;
+                    abd.rc = rc;
+                    taskbar::appbar_message(ABM_SETPOS, &mut abd);
+                } else if s.appbar_registered.swap(false, Ordering::SeqCst) {
+                    taskbar::appbar_message(ABM_REMOVE, &mut abd);
+                }
+            });
         }
     }
     // The live glass keeps a picture of exactly the band this window covers.
@@ -410,13 +443,16 @@ fn layout_extra(s: &Shared, label: &str) {
         let st = s.settings.lock().unwrap();
         (st.reserve_space, st.dock_scale())
     };
-    let mut extras = s.extras.lock().unwrap();
-    let Some(e) = extras.iter_mut().find(|e| e.label == label) else { return };
-    let hwnd = HWND(e.hwnd as _);
-    let g = geometry_of(HMONITOR(e.monitor as *mut std::ffi::c_void));
+    let (raw, g) = {
+        let mut extras = s.extras.lock().unwrap();
+        let Some(e) = extras.iter_mut().find(|e| e.label == label) else { return };
+        let g = geometry_of(HMONITOR(e.monitor as *mut std::ffi::c_void));
+        e.geometry = g;
+        (e.hwnd, g)
+    };
     unsafe {
         let _ = SetWindowPos(
-            hwnd,
+            HWND(raw as _),
             Some(HWND_TOPMOST),
             g.left,
             g.bottom - g.win_h(),
@@ -425,25 +461,44 @@ fn layout_extra(s: &Shared, label: &str) {
             SWP_NOACTIVATE,
         );
     }
-    let mut abd = appbar_data(hwnd);
-    if reserve && !s.cleaned.load(Ordering::SeqCst) {
-        if !e.appbar {
-            taskbar::appbar_message(ABM_NEW, &mut abd);
-            e.appbar = true;
-        }
-        abd.uEdge = ABE_BOTTOM;
-        abd.rc = RECT {
-            left: g.left,
-            top: g.bottom - g.strip_h(dock_scale),
-            right: g.right,
-            bottom: g.bottom,
+    let rc = RECT {
+        left: g.left,
+        top: g.bottom - g.strip_h(dock_scale),
+        right: g.right,
+        bottom: g.bottom,
+    };
+    let label = label.to_string();
+    // Not on this thread, and with no lock held: see on_shell_thread.
+    on_shell_thread(move || {
+        let Some(s) = shared() else { return };
+        let registered = {
+            let extras = s.extras.lock().unwrap();
+            match extras.iter().find(|e| e.label == label) {
+                Some(e) => e.appbar,
+                None => return, // closed meanwhile
+            }
         };
-        taskbar::appbar_message(ABM_SETPOS, &mut abd);
-    } else if e.appbar {
-        taskbar::appbar_message(ABM_REMOVE, &mut abd);
-        e.appbar = false;
-    }
-    e.geometry = g;
+        let mut abd = appbar_data(HWND(raw as _));
+        let now = if reserve && !s.cleaned.load(Ordering::SeqCst) {
+            if !registered {
+                taskbar::appbar_message(ABM_NEW, &mut abd);
+            }
+            abd.uEdge = ABE_BOTTOM;
+            abd.rc = rc;
+            taskbar::appbar_message(ABM_SETPOS, &mut abd);
+            true
+        } else {
+            if registered {
+                taskbar::appbar_message(ABM_REMOVE, &mut abd);
+            }
+            false
+        };
+        let mut extras = s.extras.lock().unwrap();
+        if let Some(e) = extras.iter_mut().find(|e| e.label == label) {
+            e.appbar = now;
+        }
+        drop(extras);
+    });
 }
 
 /// Opens, moves and closes the extra docks so that there is exactly one
@@ -804,7 +859,9 @@ unsafe extern "system" fn subclass_proc(
                     e.appbar = false;
                 }
                 relayout_extras(s);
-                taskbar::ensure();
+                // The watcher hides the new taskbar on its next pass.
+                s.geometry_dirty.store(true, Ordering::SeqCst);
+                wake();
             }
         }
         _ => {}
@@ -948,6 +1005,7 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
             ensure_styles(own);
             check_work_area(&s, &mut work_area_reported);
             sync_extras(&s);
+            check_main_thread(&s);
             if diag_left > 0 && s.ready.load(Ordering::SeqCst) {
                 diag_left -= 1;
                 log_bottom_corner(&s);
@@ -1018,6 +1076,34 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
             *s.snapshot.lock().unwrap() = built.apps.clone();
             let _ = s.app.emit("state", &built.apps);
         }
+    }
+}
+
+/// When the window's thread last answered (unix milliseconds), and when
+/// it was last asked.
+static MAIN_ANSWERED: AtomicU64 = AtomicU64::new(0);
+static MAIN_ASKED: AtomicU64 = AtomicU64::new(0);
+static MAIN_STUCK: AtomicBool = AtomicBool::new(false);
+
+/// Notes in the log when the thread that owns the dock's window stops
+/// answering (and when it comes back). A dock in that state still draws
+/// but ignores its menu; the log then says since when.
+fn check_main_thread(s: &Shared) {
+    let now = unix_ms();
+    let asked = MAIN_ASKED.load(Ordering::SeqCst);
+    let answered = MAIN_ANSWERED.load(Ordering::SeqCst);
+    let stuck = asked != 0 && answered < asked && now.saturating_sub(asked) > 10_000;
+    if stuck != MAIN_STUCK.swap(stuck, Ordering::SeqCst) {
+        util::log(if stuck {
+            "main thread: no answer for 10 seconds".to_string()
+        } else {
+            "main thread: answering again".to_string()
+        });
+    }
+    // Ask again only once the previous question was answered.
+    if asked == 0 || answered >= asked {
+        MAIN_ASKED.store(now, Ordering::SeqCst);
+        let _ = s.app.run_on_main_thread(|| MAIN_ANSWERED.store(unix_ms(), Ordering::SeqCst));
     }
 }
 
@@ -1198,10 +1284,7 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // `glassbar.exe --restore` to stop it.
     guard::spawn_watchdog();
     let quit_app = app.handle().clone();
-    guard::listen_for_quit(move || {
-        cleanup();
-        quit_app.exit(0);
-    });
+    guard::listen_for_quit(move || quit_now(&quit_app));
 
     let s1 = s.clone();
     std::thread::spawn(move || watcher_thread(s1, rx));
@@ -1218,29 +1301,77 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Undoes everything the dock changed in Windows. Runs at most once.
+///
+/// The work happens on a thread of its own and is given four seconds. It
+/// talks to Explorer, and if Explorer does not answer, quitting must not
+/// hang with it: the saved taskbar state then stays on disk and the
+/// watchdog process (guard.rs) restores the taskbar once this one is gone.
 pub fn cleanup() {
-    match SHARED.get() {
-        Some(s) => {
-            if s.cleaned.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            if s.appbar_registered.swap(false, Ordering::SeqCst) {
-                let mut abd = appbar_data(HWND(s.hwnd as _));
-                taskbar::appbar_message(ABM_REMOVE, &mut abd);
-            }
-            for e in s.extras.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
-                if e.appbar {
-                    let mut abd = appbar_data(HWND(e.hwnd as _));
-                    taskbar::appbar_message(ABM_REMOVE, &mut abd);
-                    e.appbar = false;
-                }
-            }
-            taskbar::restore();
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(s) = SHARED.get() {
+        s.cleaned.store(true, Ordering::SeqCst);
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        cleanup_now();
+        let _ = tx.send(());
+    });
+    let started = Instant::now();
+    loop {
+        if rx.try_recv().is_ok() {
+            return;
         }
-        None => {
-            taskbar::restore();
+        if started.elapsed() > Duration::from_secs(4) {
+            util::log("cleanup: Windows did not answer in time; leaving the rest to the watchdog");
+            return;
+        }
+        // While waiting, keep answering messages other programs send to
+        // our windows (Explorer does, when the reserved strip goes away).
+        // This removes nothing from the queue.
+        unsafe {
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn cleanup_now() {
+    if let Some(s) = SHARED.get() {
+        if s.appbar_registered.swap(false, Ordering::SeqCst) {
+            let mut abd = appbar_data(HWND(s.hwnd as _));
+            taskbar::appbar_message(ABM_REMOVE, &mut abd);
+        }
+        // Copy the list first: no lock is held while Explorer is asked.
+        let extras: Vec<isize> = s
+            .extras
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .filter_map(|e| std::mem::replace(&mut e.appbar, false).then_some(e.hwnd))
+            .collect();
+        for hwnd in extras {
+            let mut abd = appbar_data(HWND(hwnd as _));
+            taskbar::appbar_message(ABM_REMOVE, &mut abd);
         }
     }
+    taskbar::restore();
+}
+
+/// Cleans up and ends the program, whatever state its window is in.
+fn quit_now(app: &AppHandle) {
+    cleanup();
+    // The normal way out goes through the window's thread. If that thread
+    // is stuck, end the program regardless.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(1500));
+        util::log("quit: the window did not close by itself, ending the program");
+        std::process::exit(0);
+    });
+    app.exit(0);
 }
 
 // -------------------------------------------------------------- commands
@@ -1261,7 +1392,7 @@ fn settings_json(s: &Shared) -> serde_json::Value {
 
 /// The UI calls this once it has loaded. Only now is the real taskbar
 /// hidden and the dock shown: if the UI never loads, Windows stays as is.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ready(app: AppHandle, window: tauri::WebviewWindow) -> serde_json::Value {
     let Some(s) = shared() else { return serde_json::Value::Null };
     // A dock on another monitor only needs the settings: the taskbar and
@@ -1272,12 +1403,16 @@ pub fn ready(app: AppHandle, window: tauri::WebviewWindow) -> serde_json::Value 
     let first = !s.ready.swap(true, Ordering::SeqCst);
     let mode = s.settings.lock().unwrap().taskbar_mode.clone();
     let s2 = s.clone();
+    // Hiding the taskbar asks Explorer and may wait for it: here, not on
+    // the window's thread.
+    if !s.cleaned.load(Ordering::SeqCst) {
+        taskbar::apply(&mode);
+    }
     let _ = app.run_on_main_thread(move || {
         if s2.cleaned.load(Ordering::SeqCst) {
             return; // already shutting down
         }
         let hwnd = HWND(s2.hwnd as _);
-        taskbar::apply(&mode);
         layout(&s2); // also reserves the dock's strip now that `ready` is set
         if !s2.hidden_for_fullscreen.load(Ordering::SeqCst) {
             unsafe {
@@ -1354,14 +1489,14 @@ pub fn get_tray() -> Vec<tray::TrayApp> {
 
 /// Passes a click on a tray icon to the program that owns it. `kind` is
 /// "left", "double" or "right" (which opens the program's own menu).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn tray_click(id: String, kind: String) {
     tray_host::click(&id, &kind);
 }
 
 /// Starts a background app again, which brings its window up. Only
 /// programs from the last `get_tray` list are accepted.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn launch_tray(id: String) {
     let Some(s) = shared() else { return };
     if s.tray_ids.lock().unwrap().contains(&id) {
@@ -1373,7 +1508,7 @@ pub fn launch_tray(id: String) {
 
 /// Shows the real Windows taskbar for a few seconds with focus on its
 /// tray, for the icon menus the dock cannot offer itself.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn tray_peek() {
     taskbar::peek(12);
     shell::action("tray");
@@ -1442,14 +1577,14 @@ pub fn backdrop_frame(after: u32) -> tauri::ipc::Response {
 /// Opens the download page for the newest release in the user's browser.
 /// The address is fixed here: nothing the UI or the network says can make
 /// the dock open a different one.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_releases() {
     shell::open(RELEASES_URL);
 }
 
 /// A click on an app's window: focus it, or minimise it if it already has
 /// focus (the same toggle the Windows taskbar does).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn activate(hwnd: i64) {
     let Some(s) = shared() else { return };
     let h = util::to_hwnd(hwnd);
@@ -1477,7 +1612,7 @@ pub fn activate(hwnd: i64) {
     wake();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn close_window(hwnd: i64) {
     let h = util::to_hwnd(hwnd);
     unsafe {
@@ -1489,7 +1624,7 @@ pub fn close_window(hwnd: i64) {
 
 /// Opens an app from the dock by its id. Only ids the dock itself listed
 /// can be launched, never an arbitrary path from the UI.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn launch(id: String) {
     let Some(s) = shared() else { return };
     let target = s.launch.lock().unwrap().get(&id).cloned();
@@ -1499,12 +1634,12 @@ pub fn launch(id: String) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shell_action(name: String) {
     shell::action(&name);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_setting(key: String, value: serde_json::Value) -> serde_json::Value {
     let Some(s) = shared() else { return serde_json::Value::Null };
     {
@@ -1639,11 +1774,12 @@ pub async fn open_settings(app: AppHandle) {
     }
 }
 
-#[tauri::command]
+// Not on the window's thread (`async`): quitting has to work even when
+// that thread is not answering.
+#[tauri::command(async)]
 pub fn quit(app: AppHandle) {
     util::log("quit: requested from the dock menu");
-    cleanup();
-    app.exit(0);
+    quit_now(&app);
 }
 
 /// Lets the UI write its own errors to the log file.

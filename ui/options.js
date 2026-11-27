@@ -26,6 +26,7 @@ window.GlassOptions = (() => {
     ui_show_volume: true,
     ui_show_network: true,
     ui_show_bell: true,
+    ui_show_badges: true,      // unread counts and attention marks on app icons
     ui_group_windows: true,    // one icon per app; false = one per window
     ui_monitor: 0,             // which screen: 0 = primary, then left to right
     ui_all_monitors: false,    // a dock without app icons on the other screens too

@@ -85,15 +85,36 @@ pub fn ask_running_dock_to_quit() {
 }
 
 /// Starts the watchdog for this dock process.
+///
+/// It is started through a go-between that exits at once (`--watch-launch`,
+/// see `launch_watchdog`), so the watchdog is nobody's child process. Task
+/// Manager's "End task" ends a program together with its child processes;
+/// a watchdog that died with the dock could not bring the taskbar back.
 pub fn spawn_watchdog() {
     let Ok(exe) = std::env::current_exe() else { return };
     let pid = unsafe { GetCurrentProcessId() };
     if let Err(e) = std::process::Command::new(exe)
-        .arg("--watch")
+        .arg("--watch-launch")
         .arg(pid.to_string())
         .spawn()
     {
         util::log(format!("guard: could not start the watchdog: {}", e));
+    }
+}
+
+/// The go-between: starts the real watchdog for `pid` and returns.
+pub fn launch_watchdog(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let Ok(exe) = std::env::current_exe() else { return };
+    if let Err(e) = std::process::Command::new(exe)
+        .arg("--watch")
+        .arg(pid.to_string())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+    {
+        util::log(format!("guard: could not start the detached watchdog: {}", e));
     }
 }
 
@@ -122,4 +143,5 @@ pub fn watch(pid: u32) {
         }
         std::thread::sleep(Duration::from_secs(1));
     }
+    util::log("watchdog: gave up; the next GlassBar start or `glassbar.exe --restore` will restore the taskbar");
 }
