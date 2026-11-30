@@ -551,7 +551,10 @@ fn sync_extras(s: &Arc<Shared>) {
         let built = tauri::WebviewWindowBuilder::new(&s.app, &label, tauri::WebviewUrl::App("index.html".into()))
             .title("GlassBar")
             // Tells the page it is a secondary dock: no app icons.
-            .initialization_script("window.__GLASSBAR_SECONDARY = true;")
+            .initialization_script(&format!(
+                "window.__GLASSBAR_SECONDARY = true; window.__GLASSBAR_LABEL = '{}';",
+                label
+            ))
             .decorations(false)
             .transparent(true)
             .shadow(false)
@@ -726,27 +729,42 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code >= 0 && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) {
         if let Some(s) = SHARED.get() {
             let at = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
-            // Every dock except the one that was pressed hears about it,
-            // so a list open on one screen closes when the dock on
-            // another screen is used. Never wait for the lock in here: a
-            // slow mouse hook makes the pointer stutter.
+            // One message for every dock, naming the dock that was pressed
+            // ("" when the press was somewhere else). Each dock closes its
+            // list unless it is the one named, so a list open on one
+            // screen closes when the dock on another screen is used.
+            //
+            // (Versions 0.8.0 to 0.8.2 sent a separate message to each
+            // dock that was not pressed. But a page hears messages meant
+            // for any window, so with two docks the pressed one always
+            // closed its menu before the click arrived and no menu button
+            // worked.)
+            //
+            // Never wait for the lock in here: a slow mouse hook makes the
+            // pointer stutter.
             let root = GetAncestor(WindowFromPoint(at), GA_ROOT).0 as isize;
-            match s.extras.try_lock() {
-                Ok(extras) => {
-                    if root != s.hwnd {
-                        let _ = s.app.emit_to("dock", "outside_click", ());
-                    }
-                    for e in extras.iter().filter(|e| e.hwnd != root) {
-                        let _ = s.app.emit_to(e.label.as_str(), "outside_click", ());
+            let pressed: Option<String> = if root == s.hwnd {
+                Some("dock".to_string())
+            } else {
+                match s.extras.try_lock() {
+                    Ok(extras) => Some(
+                        extras
+                            .iter()
+                            .find(|e| e.hwnd == root)
+                            .map(|e| e.label.clone())
+                            .unwrap_or_default(),
+                    ),
+                    // Could not tell which dock: say nothing if it was
+                    // one of our own windows.
+                    Err(_) => {
+                        let mut pid = 0u32;
+                        GetWindowThreadProcessId(HWND(root as _), Some(&mut pid));
+                        (pid != s.own_pid).then(String::new)
                     }
                 }
-                Err(_) => {
-                    let mut pid = 0u32;
-                    GetWindowThreadProcessId(HWND(root as _), Some(&mut pid));
-                    if pid != s.own_pid {
-                        let _ = s.app.emit("outside_click", ());
-                    }
-                }
+            };
+            if let Some(label) = pressed {
+                let _ = s.app.emit("outside_click", label);
             }
         }
     }

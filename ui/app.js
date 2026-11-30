@@ -78,6 +78,10 @@
   // icons, and no live glass: the screen capture follows the main dock.
   // (In the browser preview: open the page with ?secondary to see one.)
   const SECONDARY = !!window.__GLASSBAR_SECONDARY || (!window.__TAURI__ && location.search.includes('secondary'));
+  // This dock window's name, as the backend knows it.
+  const MY_LABEL = window.__GLASSBAR_LABEL || 'dock';
+  let lastPressAt = -1e9; // when this page last saw a mouse button go down
+  document.addEventListener('pointerdown', () => { lastPressAt = performance.now(); }, true);
   const liveWanted = () => !SECONDARY && !!settings.live_glass && settings.theme !== 'midnight' && Glass.ok;
 
   function syncBackdropRect(shapes) {
@@ -1091,7 +1095,19 @@
     await listen('backdrop', pullFrame);
     await listen('settings', (e) => applySettings(e.payload));
     // A mouse button went down somewhere that is not the dock.
-    await listen('outside_click', () => { hideTip(); closePanel(); });
+    // The message names the dock that was pressed; that one keeps its list
+    // open (the press may be on one of the list's own buttons).
+    await listen('outside_click', (e) => {
+      if (e.payload === MY_LABEL) return;
+      // Whatever the backend says, a press this page itself received is
+      // not "outside": wait a moment for it to arrive before closing.
+      const at = performance.now();
+      setTimeout(() => {
+        if (lastPressAt >= at - 250) return;
+        hideTip();
+        closePanel();
+      }, 90);
+    });
 
     // From here the backend hides the Windows taskbar and shows the dock.
     applySettings(await invoke('ready'));
@@ -1194,7 +1210,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.8.2' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.8.3' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [
