@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, GetClientRect, GetWindowThreadProcessId, ShowWindowAsync, PeekMessageW, PM_NOREMOVE, MSLLHOOKSTRUCT, PostThreadMessageW, UnhookWindowsHookEx, HHOOK, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, GetClientRect, GetWindowThreadProcessId, ShowWindowAsync, PeekMessageW, PM_NOREMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, HWND_NOTOPMOST, GetWindowRect, MSLLHOOKSTRUCT, PostThreadMessageW, UnhookWindowsHookEx, HHOOK, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
@@ -1730,11 +1730,14 @@ pub fn get_settings() -> serde_json::Value {
 /// brings it forward if it is already open. Async because Windows cannot
 /// create a window from inside a synchronous command.
 #[tauri::command]
-pub async fn open_settings(app: AppHandle) {
+pub async fn open_settings(app: AppHandle, window: tauri::WebviewWindow) {
+    util::log(format!("settings: asked for from {}", window.label()));
+    // The screen of the dock the request came from: the window opens there.
+    let from = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
     if let Some(w) = app.get_webview_window("settings") {
         let _ = w.unminimize();
         let _ = w.show();
-        let _ = w.set_focus();
+        show_settings_window(&w, from, false);
         return;
     }
     let theme = shared()
@@ -1762,15 +1765,64 @@ pub async fn open_settings(app: AppHandle) {
     .center()
     .build();
     match built {
-        // A window created by a program that is not in the foreground (the
-        // dock never is) can open behind everything else. Bring it forward
-        // explicitly, as the "already open" path above does.
         Ok(w) => {
             let _ = w.show();
             let _ = w.unminimize();
-            let _ = w.set_focus();
+            show_settings_window(&w, from, true);
         }
         Err(e) => util::log(format!("settings window: {}", e)),
+    }
+}
+
+/// Makes sure the settings window can be seen: on a screen that exists
+/// (the one of the dock that was clicked, when it is new or was left on a
+/// screen that is gone), and in front of the other windows.
+///
+/// The dock never has keyboard focus, so Windows treats this program as
+/// being in the background and may open its window behind the others, or
+/// on another screen than the one the user is looking at. With several
+/// screens that looked like "Settings does nothing".
+fn show_settings_window(w: &tauri::WebviewWindow, from: isize, fresh: bool) {
+    let Ok(hwnd) = w.hwnd() else { return };
+    let hwnd = HWND(hwnd.0);
+    unsafe {
+        let on_screen = !windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL).is_invalid();
+        if fresh || !on_screen {
+            let target = if from != 0 {
+                windows::Win32::Graphics::Gdi::MonitorFromWindow(HWND(from as _), windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST)
+            } else {
+                MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+            };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(target, &mut mi).as_bool() {
+                let area = mi.rcWork;
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                // First onto that screen (the window's size may change
+                // with the screen's scaling), then centred on it.
+                let _ = SetWindowPos(hwnd, None, area.left + 40, area.top + 40, 0, 0, flags);
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                let (w_px, h_px) = (r.right - r.left, r.bottom - r.top);
+                let x = area.left + ((area.right - area.left - w_px) / 2).max(0);
+                let y = area.top + ((area.bottom - area.top - h_px) / 2).max(0);
+                let _ = SetWindowPos(hwnd, None, x, y, 0, 0, flags);
+            }
+        }
+        // To the front: above everything for a moment, then an ordinary
+        // window again, and with keyboard focus if Windows allows it.
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+        shell::bring_to_front(hwnd);
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        util::log(format!(
+            "settings: shown at ({},{})-({},{}) fresh={} was_on_screen={}",
+            r.left, r.top, r.right, r.bottom, fresh, on_screen
+        ));
     }
 }
 
