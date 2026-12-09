@@ -45,9 +45,10 @@
   const dockRadius = () => Math.min(DOCK_H / 2, Math.max(0, Number(opt('ui_radius')))) * dockScale();
   let regionKey = '';
   let backdropKey = '';
-  function rectOf(el, pad, radius) {
+  // `top` is the padding above the element when it differs from the rest.
+  function rectOf(el, pad, radius, top = pad) {
     const r = el.getBoundingClientRect();
-    return { x: r.left - pad, y: r.top - pad, w: r.width + pad * 2, h: r.height + pad * 2, r: radius + pad };
+    return { x: r.left - pad, y: r.top - top, w: r.width + pad * 2, h: r.height + pad + top, r: radius + Math.min(pad, top) };
   }
   function syncRegions() {
     // The exact glass shapes, for the shader...
@@ -58,9 +59,13 @@
     syncBackdropRect(shapes);
 
     // ...and the same shapes with room for their shadows, for the window.
-    const rects = [rectOf(dock, 10, dockRadius())];
-    if (!tip.hidden) rects.push(rectOf(tip, 6, 10));
-    if (!panel.hidden) rects.push(rectOf(panel, 10, 14));
+    // Everything in these rectangles belongs to the dock's window and
+    // takes the clicks there, also where only a faint shadow is drawn. So
+    // the margins stay small wherever they lie over other programs'
+    // windows: above the dock, and around the tooltip and the lists.
+    const rects = [rectOf(dock, 10, dockRadius(), 2)];
+    if (!tip.hidden) rects.push(rectOf(tip, 3, 10));
+    if (!panel.hidden) rects.push(rectOf(panel, 4, 14));
     const key = rects.map((r) => [r.x, r.y, r.w, r.h].map(Math.round).join(',')).join('|');
     if (key === regionKey) return;
     regionKey = key;
@@ -171,7 +176,10 @@
   function getIcon(key) {
     if (!key) return Promise.resolve(null);
     if (!iconCache.has(key)) {
-      iconCache.set(key, invoke('get_icon', { key }).catch(() => null));
+      // An icon the backend does not have yet is asked for again later.
+      const asked = invoke('get_icon', { key }).catch(() => null);
+      iconCache.set(key, asked);
+      asked.then((src) => { if (!src && iconCache.get(key) === asked) iconCache.delete(key); });
     }
     return iconCache.get(key);
   }
@@ -228,21 +236,32 @@
     return el;
   }
 
+  function loadIcon(el, app) {
+    const img = el.querySelector('img');
+    const letter = el.querySelector('.letter');
+    getIcon(app.icon).then((src) => {
+      if (el._app.icon !== app.icon || !src) return;
+      // Swap the letter tile for the icon only once it has really loaded.
+      img.onload = () => { img.hidden = false; letter.hidden = true; };
+      img.src = src;
+    });
+  }
+  // The backend has read more icons: ask again for the ones still missing.
+  function loadMissingIcons() {
+    for (const el of cells.values()) {
+      if (el._app && el.querySelector('img').hidden) loadIcon(el, el._app);
+    }
+  }
+
   function updateCell(el, app) {
     const prev = el._app;
     el._app = app;
 
     if (!prev || prev.icon !== app.icon) {
-      const img = el.querySelector('img');
       const letter = el.querySelector('.letter');
       letter.textContent = (app.name || '?').trim().charAt(0).toUpperCase();
       letter.style.background = letterStyle(app);
-      getIcon(app.icon).then((src) => {
-        if (el._app.icon !== app.icon || !src) return;
-        // Swap the letter tile for the icon only once it has really loaded.
-        img.onload = () => { img.hidden = false; letter.hidden = true; };
-        img.src = src;
-      });
+      loadIcon(el, app);
     }
 
     const n = app.windows.length;
@@ -538,9 +557,31 @@
     return b;
   }
 
+  // A list that is rebuilt while a mouse button is down on it loses the
+  // click: the pressed row is gone when the button comes up. Titles of
+  // open windows change all the time (a document being edited, a
+  // download counting up), so a rebuild waits until the button is up.
+  let panelPressed = false;
+  let panelDeferred = null;
+  panel.addEventListener('pointerdown', () => { panelPressed = true; });
+  for (const ev of ['pointerup', 'pointercancel']) {
+    document.addEventListener(ev, () => {
+      if (!panelPressed) return;
+      panelPressed = false;
+      const again = panelDeferred;
+      panelDeferred = null;
+      // After the click that this button-up produces.
+      if (again) setTimeout(() => { if (!panel.hidden && !panelPressed) again(); }, 0);
+    }, true);
+  }
+
   function openPanel(target, build) {
     hideTip();
     const wasOpen = !panel.hidden;
+    if (wasOpen && panelPressed) {
+      panelDeferred = () => openPanel(target, build);
+      return;
+    }
     const scroll = wasOpen ? panel.scrollTop : 0;
     panel.textContent = '';
     panel.className = 'glass pop';
@@ -567,6 +608,7 @@
     closeTimer = 0;
     panelApp = null;
     panelKind = null;
+    panelDeferred = null;
     if (panel.hidden) return;
     panel.hidden = true;
     invoke('watch_outside', { on: false });
@@ -754,7 +796,12 @@
         const res = await invoke('volume_step', { delta });
         if (res) {
           applyVolume(res[0], res[1]);
-          tip.textContent = btn.dataset.tip;
+          // Only if the tooltip is still this button's.
+          if (!tip.hidden && btn.matches(':hover')) {
+            tip.textContent = btn.dataset.tip;
+            placeAbove(tip, btn);
+            syncRegions();
+          }
         }
       } finally {
         busy = false;
@@ -991,7 +1038,8 @@
           if (app.live) invoke('tray_click', { id: app.id, kind });
           else if (kind !== 'right') invoke('launch_tray', { id: app.id });
         };
-        row.addEventListener('click', () => send('left'));
+        // The second click of a double click is the 'double' below.
+        row.addEventListener('click', (e) => { if (e.detail < 2) send('left'); });
         row.addEventListener('dblclick', () => send('double'));
         row.addEventListener('contextmenu', (e) => {
           e.preventDefault();
@@ -1088,6 +1136,7 @@
     setInterval(tick, 1000);
 
     await listen('state', (e) => { if (!SECONDARY) { apps = e.payload; render(); } });
+    await listen('icons', loadMissingIcons);
     await listen('sys', (e) => applySys(e.payload));
     await listen('wallpaper', (e) => applyWall(e.payload));
     await listen('geometry', () => { regionKey = ''; pulse(800); });
@@ -1113,20 +1162,34 @@
     applySettings(await invoke('ready'));
     syncRegions();
 
-    if (!SECONDARY) apps = await invoke('get_state');
+    // Before the requests below: if one of them fails, the dock must
+    // still follow its own size.
+    new ResizeObserver(() => syncRegions()).observe(dock);
+    new ResizeObserver(queueRender).observe($('widgets'));
+    window.addEventListener('resize', queueRender);
+    let ticks = 0;
+    setInterval(() => {
+      // Safety net. Every fifth second the shapes are sent again even if
+      // they look unchanged here: the window's scaling may have changed
+      // under them (another monitor, another zoom level).
+      if (++ticks % 5 === 0) { regionKey = ''; backdropKey = ''; }
+      syncRegions();
+      checkTip();
+    }, 1000);
+
+    const attempt = async (what, fn) => {
+      try { await fn(); } catch (e) { invoke('log_js', { msg: `${what} failed: ${e}` }).catch(() => {}); }
+    };
+    await attempt('get_state', async () => { if (!SECONDARY) apps = (await invoke('get_state')) || []; });
     render();
-    applyWall(await invoke('get_wallpaper'));
-    claude = (await invoke('get_claude')) || claude;
+    await attempt('get_wallpaper', async () => applyWall(await invoke('get_wallpaper')));
+    await attempt('get_claude', async () => { claude = (await invoke('get_claude')) || claude; });
     renderClaude();
     setInterval(renderClaude, 30000); // keeps "time left" current
 
     setTimeout(checkUpdate, 15000);
     setInterval(checkUpdate, 4 * 3600 * 1000);
 
-    new ResizeObserver(() => syncRegions()).observe(dock);
-    new ResizeObserver(queueRender).observe($('widgets'));
-    window.addEventListener('resize', queueRender);
-    setInterval(() => { syncRegions(); checkTip(); }, 1000); // safety net
   }
 
   // --------------------------------------------- browser-only stand-in
@@ -1202,6 +1265,17 @@
         }
         emit('state', list);
       },
+      // An app with two windows whose titles are very long; `retitle`
+      // changes them, as a document being edited does.
+      long: () => {
+        const t = (n) => `${'Çok uzun bir dosya adı '.repeat(24)}${n}.xlsx - Excel`;
+        list = [...list, { id: 'long', name: 'Excel', pinned: false, icon: '', windows: [win(t(1)), win(t(2))] }];
+        emit('state', list);
+      },
+      retitle: () => {
+        list = list.map((a) => (a.id === 'long' ? { ...a, windows: a.windows.map((w) => ({ ...w, title: `* ${w.title}` })) } : a));
+        emit('state', list);
+      },
       limit: () => emit('claude', { ...claudeStats, limit_type: 'five_hour', limit_resets_at: now + 5400 }),
       add: () => { if (extra.length) { list = [...list, extra.shift()]; emit('state', list); } },
       remove: () => { const i = list.findIndex((a) => !a.pinned); if (i >= 0) { extra.push(list[i]); list = list.filter((_, j) => j !== i); emit('state', list); } },
@@ -1210,7 +1284,7 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.8.3' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.8.4' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
         case 'get_tray': return [

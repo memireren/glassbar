@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, GetClientRect, GetWindowThreadProcessId, ShowWindowAsync, PeekMessageW, PM_NOREMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, HWND_NOTOPMOST, GetWindowRect, MSLLHOOKSTRUCT, PostThreadMessageW, UnhookWindowsHookEx, HHOOK, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, GetClientRect, ShowWindowAsync, PeekMessageW, PM_NOREMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, HWND_NOTOPMOST, GetWindowRect, MSLLHOOKSTRUCT, PostThreadMessageW, UnhookWindowsHookEx, HHOOK, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, CallNextHookEx, FindWindowW, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, SetWindowDisplayAffinity, WindowFromPoint, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
@@ -188,6 +188,41 @@ fn on_shell_thread(job: impl FnOnce() + Send + 'static) {
         Mutex::new(tx)
     });
     let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Box::new(job));
+}
+
+/// Runs `job` soon on a thread of its own, in order. For the low-level
+/// mouse and keyboard hooks: Windows calls those for every press on the
+/// whole system and waits for the answer, so anything slow in them makes
+/// the pointer and the keyboard stutter everywhere, and a hook that takes
+/// too long is silently removed. The hooks only hand their work over.
+fn after_hook(job: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static JOBS: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    let tx = JOBS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        Mutex::new(tx)
+    });
+    if let Ok(tx) = tx.try_lock() {
+        let _ = tx.send(Box::new(job));
+    }
+}
+
+/// Brings Windows' taskbar in line with the chosen mode, on the shell
+/// thread: it asks Explorer, and the watcher must not wait for that.
+fn ensure_taskbar_soon() {
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::SeqCst) {
+        return; // one is already waiting
+    }
+    on_shell_thread(|| {
+        taskbar::ensure();
+        PENDING.store(false, Ordering::SeqCst);
+    });
 }
 
 /// Asks the watcher thread to refresh the window list now.
@@ -532,8 +567,11 @@ fn sync_extras(s: &Arc<Shared>) {
     };
     for e in closing {
         if e.appbar {
-            let mut abd = appbar_data(HWND(e.hwnd as _));
-            taskbar::appbar_message(ABM_REMOVE, &mut abd);
+            let raw = e.hwnd;
+            on_shell_thread(move || {
+                let mut abd = appbar_data(HWND(raw as _));
+                taskbar::appbar_message(ABM_REMOVE, &mut abd);
+            });
         }
         if let Some(w) = s.app.get_webview_window(&e.label) {
             let _ = w.close();
@@ -727,48 +765,38 @@ fn tray_flyout_open() -> bool {
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let msg = wparam.0 as u32;
     if code >= 0 && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) {
-        if let Some(s) = SHARED.get() {
-            let at = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
-            // One message for every dock, naming the dock that was pressed
-            // ("" when the press was somewhere else). Each dock closes its
-            // list unless it is the one named, so a list open on one
-            // screen closes when the dock on another screen is used.
-            //
-            // (Versions 0.8.0 to 0.8.2 sent a separate message to each
-            // dock that was not pressed. But a page hears messages meant
-            // for any window, so with two docks the pressed one always
-            // closed its menu before the click arrived and no menu button
-            // worked.)
-            //
-            // Never wait for the lock in here: a slow mouse hook makes the
-            // pointer stutter.
-            let root = GetAncestor(WindowFromPoint(at), GA_ROOT).0 as isize;
-            let pressed: Option<String> = if root == s.hwnd {
-                Some("dock".to_string())
-            } else {
-                match s.extras.try_lock() {
-                    Ok(extras) => Some(
-                        extras
-                            .iter()
-                            .find(|e| e.hwnd == root)
-                            .map(|e| e.label.clone())
-                            .unwrap_or_default(),
-                    ),
-                    // Could not tell which dock: say nothing if it was
-                    // one of our own windows.
-                    Err(_) => {
-                        let mut pid = 0u32;
-                        GetWindowThreadProcessId(HWND(root as _), Some(&mut pid));
-                        (pid != s.own_pid).then(String::new)
-                    }
-                }
-            };
-            if let Some(label) = pressed {
-                let _ = s.app.emit("outside_click", label);
-            }
-        }
+        let at = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
+        let (x, y) = (at.x, at.y);
+        after_hook(move || report_press(POINT { x, y }));
     }
     CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// Tells the docks where a mouse button went down. One message for every
+/// dock, naming the dock that was pressed ("" when the press was
+/// somewhere else). Each dock closes its list unless it is the one named,
+/// so a list open on one screen closes when the dock on another screen is
+/// used.
+///
+/// (Versions 0.8.0 to 0.8.2 sent a separate message to each dock that was
+/// not pressed. But a page hears messages meant for any window, so with
+/// two docks the pressed one always closed its menu before the click
+/// arrived and no menu button worked.)
+fn report_press(at: POINT) {
+    let Some(s) = SHARED.get() else { return };
+    let root = unsafe { GetAncestor(WindowFromPoint(at), GA_ROOT).0 as isize };
+    let label = if root == s.hwnd {
+        "dock".to_string()
+    } else {
+        s.extras
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|e| e.hwnd == root)
+            .map(|e| e.label.clone())
+            .unwrap_or_default()
+    };
+    let _ = s.app.emit("outside_click", label);
 }
 
 /// Sees every key press system-wide, only to notice the screenshot keys
@@ -781,7 +809,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             && (down(VK_LWIN.0) || down(VK_RWIN.0))
             && down(VK_SHIFT.0);
         if key == VK_SNAPSHOT.0 as u32 || snip {
-            begin_screenshot(12_000);
+            after_hook(|| begin_screenshot(12_000));
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -921,7 +949,14 @@ const MSG_MOUSE_WATCH: u32 = WM_APP + 2;
 /// Installs or removes the mouse hook. Must run on `hook_thread`, whose
 /// message loop delivers the hook's calls.
 unsafe fn set_mouse_hook(on: bool) {
-    let current = MOUSE_HOOK.load(Ordering::SeqCst);
+    let mut current = MOUSE_HOOK.load(Ordering::SeqCst);
+    // Windows removes a hook that once answered too slowly, without
+    // telling anyone. So a list that opens always gets a fresh one.
+    if on && current != 0 {
+        let _ = UnhookWindowsHookEx(HHOOK(current as *mut std::ffi::c_void));
+        MOUSE_HOOK.store(0, Ordering::SeqCst);
+        current = 0;
+    }
     if on && current == 0 {
         match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) {
             Ok(h) => MOUSE_HOOK.store(h.0 as isize, Ordering::SeqCst),
@@ -1019,7 +1054,7 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
         if dirty || last_slow.map(|t| t.elapsed() > Duration::from_secs(3)).unwrap_or(true) {
             last_slow = Some(Instant::now());
             tracker.refresh_pinned();
-            taskbar::ensure();
+            ensure_taskbar_soon();
             ensure_styles(own);
             check_work_area(&s, &mut work_area_reported);
             sync_extras(&s);
@@ -1074,8 +1109,21 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
 
         let built = tracker.build(own, s.last_active.load(Ordering::SeqCst));
         s.last_active.store(built.active, Ordering::SeqCst);
-        // Reading an icon from the shell can take a while: do it without
-        // holding the cache lock, which the UI thread also needs.
+        *s.launch.lock().unwrap() = built.launch;
+
+        // The list goes out first: a new app shows at once (with its
+        // initial on a tile), and its icon follows when it has been read.
+        let json = serde_json::to_string(&built.apps).unwrap_or_default();
+        if json != last_json {
+            last_json = json;
+            *s.snapshot.lock().unwrap() = built.apps.clone();
+            let _ = s.app.emit("state", &built.apps);
+        }
+
+        // Reading an icon from the shell can take a while (a program that
+        // is just starting, a busy disk): do it without holding the cache
+        // lock, which the UI thread also needs.
+        let mut new_icons = false;
         for (key, src) in &built.icon_sources {
             if s.icons.lock().unwrap().contains_key(key) {
                 continue;
@@ -1084,15 +1132,11 @@ fn watcher_thread(s: Arc<Shared>, rx: Receiver<()>) {
             if icon.is_none() && !src.is_empty() {
                 util::log(format!("icons: none for {}", src));
             }
+            new_icons |= icon.is_some();
             s.icons.lock().unwrap().insert(key.clone(), icon);
         }
-        *s.launch.lock().unwrap() = built.launch;
-
-        let json = serde_json::to_string(&built.apps).unwrap_or_default();
-        if json != last_json {
-            last_json = json;
-            *s.snapshot.lock().unwrap() = built.apps.clone();
-            let _ = s.app.emit("state", &built.apps);
+        if new_icons {
+            let _ = s.app.emit("icons", ());
         }
     }
 }
@@ -1739,7 +1783,7 @@ fn window_theme(theme: &str) -> tauri::Theme {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_settings() -> serde_json::Value {
     shared().map(|s| settings_json(&s)).unwrap_or(serde_json::Value::Null)
 }

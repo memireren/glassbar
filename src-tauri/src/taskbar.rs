@@ -72,6 +72,26 @@ pub fn state_path() -> PathBuf {
 /// cannot know that window's handle. So any "Shell_TrayWnd" that belongs
 /// to a program with the same file name as ours is skipped.
 pub fn real_tray() -> Option<HWND> {
+    // Finding it means asking about several windows and their programs;
+    // this is called many times a second, so the answer is kept for as
+    // long as that window exists. (Explorer restarting makes a new one.)
+    static FOUND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    let known = FOUND.load(Ordering::SeqCst);
+    if known != 0 {
+        let h = HWND(known as *mut std::ffi::c_void);
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)).as_bool() } {
+            return Some(h);
+        }
+        FOUND.store(0, Ordering::SeqCst);
+    }
+    let found = find_real_tray();
+    if let Some(h) = found {
+        FOUND.store(h.0 as isize, Ordering::SeqCst);
+    }
+    found
+}
+
+fn find_real_tray() -> Option<HWND> {
     let own_host = crate::tray_host::host_window();
     let own_file = std::env::current_exe()
         .ok()
