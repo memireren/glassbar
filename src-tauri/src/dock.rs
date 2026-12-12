@@ -157,6 +157,8 @@ pub struct Shared {
     claude: Mutex<Option<ClaudeStats>>,
     /// Background apps last listed for the UI; only these may be launched.
     tray_ids: Mutex<HashSet<String>>,
+    /// The jump-list entries last shown for each app (see `get_jump`).
+    jump: Mutex<HashMap<String, Vec<crate::jumplist::JumpItem>>>,
     wake_tx: SyncSender<()>,
 }
 
@@ -1292,6 +1294,7 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         wallpaper: Mutex::new(None),
         claude: Mutex::new(None),
         tray_ids: Mutex::new(HashSet::new()),
+        jump: Mutex::new(HashMap::new()),
         wake_tx: tx,
     });
     let _ = SHARED.set(s.clone());
@@ -1693,6 +1696,68 @@ pub fn launch(id: String) {
     match target {
         Some(t) => shell::open(&t),
         None => util::log(format!("launch: unknown app id {:?}", id)),
+    }
+}
+
+/// One entry of an app's own menu, as the UI gets it. What it starts
+/// stays here: the UI only says "the third entry of that app".
+#[derive(Serialize)]
+pub struct JumpOut {
+    title: String,
+    group: String,
+}
+
+/// The app's own entries for its right-click menu: its tasks ("New
+/// incognito window"), its lists and its recent files. `hwnd` is one of
+/// its windows when it is running.
+#[tauri::command(async)]
+pub fn get_jump(id: String, hwnd: Option<i64>) -> Vec<JumpOut> {
+    let Some(s) = shared() else { return Vec::new() };
+    let is_exe = |p: &str| p.to_lowercase().ends_with(".exe");
+    let mut exes: Vec<String> = Vec::new();
+    if is_exe(&id) {
+        exes.push(id.to_lowercase());
+    }
+    if let Some(target) = s.launch.lock().unwrap().get(&id) {
+        if is_exe(target) {
+            exes.push(target.to_lowercase());
+        }
+    }
+    let mut aumid = id.strip_prefix("aumid:").map(|a| a.to_string());
+    if let Some(h) = hwnd.map(util::to_hwnd) {
+        if unsafe { IsWindow(Some(h)).as_bool() } {
+            if let Some(path) = winlist::process_path(winlist::window_pid(h)) {
+                exes.push(path.to_lowercase());
+            }
+            if aumid.is_none() {
+                aumid = winlist::window_aumid(h);
+            }
+        }
+    }
+    exes.dedup();
+    let items = crate::jumplist::read(exes, aumid);
+    let out = items
+        .iter()
+        .map(|i| JumpOut { title: i.title.clone(), group: i.group.clone() })
+        .collect();
+    let mut all = s.jump.lock().unwrap();
+    // Only the menus opened lately are worth keeping.
+    if all.len() > 40 {
+        all.clear();
+    }
+    all.insert(id, items);
+    out
+}
+
+/// Starts entry number `index` of the list `get_jump` last returned for
+/// that app.
+#[tauri::command(async)]
+pub fn jump_open(id: String, index: usize) {
+    let Some(s) = shared() else { return };
+    let item = s.jump.lock().unwrap().get(&id).and_then(|items| items.get(index).cloned());
+    match item {
+        Some(i) => shell::open_with(&i.target, &i.args, &i.dir),
+        None => util::log(format!("jump_open: no entry {} for {:?}", index, id)),
     }
 }
 

@@ -17,6 +17,7 @@ mod icons;
 mod settings;
 mod shell;
 mod sysinfo;
+mod jumplist;
 mod taskbar;
 mod tray;
 mod tray_host;
@@ -89,6 +90,8 @@ fn main() {
             dock::activate,
             dock::close_window,
             dock::launch,
+            dock::get_jump,
+            dock::jump_open,
             dock::shell_action,
             dock::set_setting,
             dock::get_settings,

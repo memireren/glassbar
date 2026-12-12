@@ -102,6 +102,35 @@ pub fn open(target: &str) {
     std::thread::spawn(move || open_now(&target));
 }
 
+/// Starts a program with arguments and a working folder (a jump-list
+/// entry such as "New incognito window").
+pub fn open_with(target: &str, args: &str, dir: &str) {
+    if target.is_empty() {
+        return;
+    }
+    let (target, args, dir) = (target.to_string(), args.to_string(), dir.to_string());
+    std::thread::spawn(move || {
+        let (wtarget, wargs, wdir) = (util::wide(&target), util::wide(&args), util::wide(&dir));
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let res = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wtarget.as_ptr()),
+                if args.is_empty() { PCWSTR::null() } else { PCWSTR(wargs.as_ptr()) },
+                if dir.is_empty() { PCWSTR::null() } else { PCWSTR(wdir.as_ptr()) },
+                SW_SHOWNORMAL,
+            );
+            if res.0 as isize <= 32 {
+                util::log(format!("shell: could not start {:?} (code {})", target, res.0 as isize));
+            }
+        }
+    });
+}
+
 fn open_now(target: &str) {
     let wtarget = util::wide(target);
     unsafe {

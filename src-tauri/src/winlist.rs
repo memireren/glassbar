@@ -111,6 +111,8 @@ pub struct Tracker {
     app_order: Vec<String>,
     pinned: Vec<Pinned>,
     pinned_sig: Vec<(PathBuf, Option<SystemTime>)>,
+    /// Explorer's own list of pins, as last read (see `taskband_blob`).
+    pinned_blob: Vec<u8>,
 }
 
 // ---------------------------------------------------------------- windows
@@ -151,7 +153,7 @@ pub fn is_cloaked(h: HWND) -> bool {
     }
 }
 
-fn window_pid(h: HWND) -> u32 {
+pub fn window_pid(h: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(h, Some(&mut pid));
@@ -225,7 +227,7 @@ pub fn process_path(pid: u32) -> Option<String> {
     }
 }
 
-fn window_aumid(h: HWND) -> Option<String> {
+pub fn window_aumid(h: HWND) -> Option<String> {
     unsafe {
         let store: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;
         let value = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
@@ -380,6 +382,109 @@ fn pinned_files() -> Vec<(PathBuf, Option<SystemTime>)> {
     files
 }
 
+/// What Explorer itself keeps about the pinned apps: one binary value
+/// with an entry per pin, in taskbar order. Its layout is not documented
+/// and is not relied on here; it is only searched for names (see
+/// `read_pinned`). Empty when it cannot be read.
+fn taskband_blob() -> Vec<u8> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    let key = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+    let value = windows::core::w!("Favorites");
+    unsafe {
+        let mut size = 0u32;
+        if RegGetValueW(HKEY_CURRENT_USER, key, value, RRF_RT_REG_BINARY, None, None, Some(&mut size)) != ERROR_SUCCESS
+            || size == 0
+            || size > 1024 * 1024
+        {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; size as usize];
+        let res = RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            value,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut size),
+        );
+        if res != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        buf.truncate(size as usize);
+        buf
+    }
+}
+
+/// Where `text` first appears in `blob` as UTF-16 (ASCII case ignored).
+fn find_utf16(blob: &[u8], text: &str) -> Option<usize> {
+    let needle: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    if needle.is_empty() || needle.len() > blob.len() {
+        return None;
+    }
+    blob.windows(needle.len())
+        .position(|w| w.iter().zip(&needle).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+}
+
+/// The app ids of packaged (Store / MSIX) apps named in the blob, with
+/// where each was found. Such an id reads "Family.Name_13characters!App".
+/// These apps have no shortcut file in the pinned folder: the blob is the
+/// only place that says they are pinned.
+fn packaged_in_blob(blob: &[u8]) -> Vec<(usize, String)> {
+    let ok = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
+    // The character at `i` if the two bytes there are plain ASCII text.
+    let at = |i: usize| -> Option<u8> {
+        match (blob.get(i), blob.get(i + 1)) {
+            (Some(&c), Some(0)) if c.is_ascii_graphic() => Some(c),
+            _ => None,
+        }
+    };
+    let mut found: Vec<(usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < blob.len() {
+        if at(i) != Some(b'!') {
+            i += 1;
+            continue;
+        }
+        let mut left: Vec<u8> = Vec::new();
+        let mut j = i;
+        while j >= 2 && left.len() < 200 {
+            match at(j - 2) {
+                Some(c) if ok(c) => left.push(c),
+                _ => break,
+            }
+            j -= 2;
+        }
+        left.reverse();
+        let mut right: Vec<u8> = Vec::new();
+        let mut k = i + 2;
+        while right.len() < 100 {
+            match at(k) {
+                Some(c) if ok(c) => right.push(c),
+                _ => break,
+            }
+            k += 2;
+        }
+        // Family name: anything, an underscore, then the 13-character
+        // publisher id.
+        let family_ok = left.len() > 14
+            && left.get(left.len() - 14) == Some(&b'_')
+            && left
+                .get(left.len() - 13..)
+                .map(|t| t.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
+                .unwrap_or(false);
+        if family_ok && !right.is_empty() {
+            let id = format!("{}!{}", String::from_utf8_lossy(&left), String::from_utf8_lossy(&right));
+            if !found.iter().any(|(_, known)| known.eq_ignore_ascii_case(&id)) {
+                found.push((j, id));
+            }
+        }
+        i = k.max(i + 2);
+    }
+    found
+}
+
 fn expand_env(s: &str) -> String {
     if !s.contains('%') {
         return s.to_string();
@@ -429,7 +534,47 @@ fn lnk_aumid(path: &Path) -> Option<String> {
     }
 }
 
-fn read_pinned(files: &[(PathBuf, Option<SystemTime>)]) -> Vec<Pinned> {
+fn read_pinned(files: &[(PathBuf, Option<SystemTime>)], blob: &[u8]) -> Vec<Pinned> {
+    let mut pinned = read_pinned_files(files);
+
+    // Packaged apps (Claude, WhatsApp, the new Outlook...) are pinned
+    // without a shortcut file. Add the ones Explorer's own list names.
+    let packaged = packaged_in_blob(blob);
+    let mut place: HashMap<String, usize> = HashMap::new();
+    for (offset, aumid) in &packaged {
+        let id = format!("aumid:{}", aumid.to_lowercase());
+        place.insert(id.clone(), *offset);
+        if pinned.iter().any(|p| p.ident.id == id) {
+            continue;
+        }
+        // Only apps that are really installed (the shell knows their name).
+        let shell_path = format!("shell:AppsFolder\\{}", aumid);
+        let Some(name) = icons::display_name(&shell_path) else { continue };
+        pinned.push(Pinned {
+            lnk: aumid.clone(),
+            ident: Ident { id, name, launch: shell_path.clone(), icon_src: shell_path },
+        });
+    }
+
+    // The order of the taskbar: where each pin is named in Explorer's
+    // list. Shortcuts are named there by their file name. What is not
+    // found keeps its place after the rest.
+    let order: Vec<usize> = pinned
+        .iter()
+        .map(|p| {
+            place.get(&p.ident.id).copied().or_else(|| {
+                let file = p.lnk.rsplit('\\').next().unwrap_or("");
+                if file.is_empty() { None } else { find_utf16(blob, file) }
+            })
+            .unwrap_or(usize::MAX)
+        })
+        .collect();
+    let mut keyed: Vec<(usize, Pinned)> = order.into_iter().zip(pinned).collect();
+    keyed.sort_by_key(|(at, _)| *at); // stable: ties keep their order
+    keyed.into_iter().map(|(_, p)| p).collect()
+}
+
+fn read_pinned_files(files: &[(PathBuf, Option<SystemTime>)]) -> Vec<Pinned> {
     files
         .iter()
         .map(|(path, _)| {
@@ -491,15 +636,18 @@ impl Tracker {
             app_order: Vec::new(),
             pinned: Vec::new(),
             pinned_sig: vec![(PathBuf::from("?"), None)], // forces the first read
+            pinned_blob: Vec::new(),
         }
     }
 
     /// Re-reads the pinned shortcuts if the folder changed.
     pub fn refresh_pinned(&mut self) {
         let files = pinned_files();
-        if files != self.pinned_sig {
-            self.pinned = read_pinned(&files);
+        let blob = taskband_blob();
+        if files != self.pinned_sig || blob != self.pinned_blob {
+            self.pinned = read_pinned(&files, &blob);
             self.pinned_sig = files;
+            self.pinned_blob = blob;
             util::log(format!(
                 "pinned: {} shortcut(s): {}",
                 self.pinned.len(),

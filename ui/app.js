@@ -445,7 +445,7 @@
       const present = cur && (shown.includes(cur) || overflow.includes(cur));
       if (!present || (!panelActions && cur.windows.length < 2)) closePanel();
       else if (JSON.stringify(cur.windows.map((w) => [w.hwnd, w.title, w.active])) !== panelSig) {
-        openAppPanel(cur, cells.get(cur.id) || moreBtn, panelActions);
+        openAppPanel(cur, cells.get(cur.id) || moreBtn, panelActions, true);
       }
     }
     if (panelKind === 'overflow') {
@@ -638,8 +638,29 @@
   }
 
   // An app's windows; with `actions`, also "new window" and "close".
-  function openAppPanel(app, el, actions) {
+  // Each app's own menu entries (see `get_jump` in dock.rs), as last
+  // read. They are asked for again whenever the menu opens: a list of
+  // recent tabs or files changes all the time.
+  const jumpCache = new Map();
+  const jumpKey = (app) => app.launchId || app.id;
+  function loadJump(app, el) {
+    const key = jumpKey(app);
+    const hwnd = app.windows.length ? app.windows[0].hwnd : null;
+    invoke('get_jump', { id: key, hwnd }).then((list) => {
+      const fresh = Array.isArray(list) ? list : [];
+      const changed = JSON.stringify(fresh) !== JSON.stringify(jumpCache.get(key) || []);
+      jumpCache.set(key, fresh);
+      // Still this app's menu? Then show what arrived.
+      const cur = panelApp && view.find((a) => a.id === panelApp.id);
+      if (changed && cur && jumpKey(cur) === key && panelKind === 'app' && panelActions && !panel.hidden) {
+        openAppPanel(cur, cells.get(cur.id) || el, true, true);
+      }
+    }).catch(() => {});
+  }
+
+  function openAppPanel(app, el, actions, loaded) {
     if (!el) return closePanel();
+    if (actions && !loaded) loadJump(app, el);
     panelApp = app;
     panelKind = 'app';
     panelActions = actions;
@@ -664,7 +685,22 @@
         p.appendChild(row);
       }
       if (!actions) return;
-      if (app.windows.length) p.appendChild(h('div', 'msep'));
+      // The app's own entries, as on the Windows taskbar: its tasks
+      // first ("New incognito window"), then its lists under their names.
+      const jump = jumpCache.get(jumpKey(app)) || [];
+      let group = null;
+      jump.forEach((entry, index) => {
+        if (entry.group !== group) {
+          group = entry.group;
+          if (index > 0 || app.windows.length) p.appendChild(h('div', 'msep'));
+          if (group) p.appendChild(h('div', 'mh sub', group));
+        }
+        p.appendChild(item(entry.title, () => {
+          closePanel();
+          invoke('jump_open', { id: jumpKey(app), index });
+        }));
+      });
+      if (app.windows.length || jump.length) p.appendChild(h('div', 'msep'));
       p.appendChild(item(app.windows.length ? 'Yeni pencere aç' : 'Aç', () => launchApp(app, el)));
       if (app.windows.length) {
         const label = app.windows.length > 1 ? `Tüm pencereleri kapat (${app.windows.length})` : 'Pencereyi kapat';
@@ -1284,9 +1320,15 @@
     const state = { settings: { ...settings }, autostart: false };
     const invoke = async (cmd, args = {}) => {
       switch (cmd) {
-        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.8.4' };
+        case 'ready': return { ...state, strip_h: 48, win_h: 560, version: '0.9.0' };
         case 'get_claude': return claudeStats;
         case 'open_settings': window.open('settings.html', 'glassbar-settings', 'width=440,height=660'); return null;
+        case 'get_jump': return args.id === 'edge' ? [
+          { title: 'Yeni pencere', group: '' },
+          { title: 'Yeni InPrivate penceresi', group: '' },
+          { title: 'GitHub', group: 'En çok ziyaret edilenler' },
+          { title: 'Haberler', group: 'En çok ziyaret edilenler' },
+        ] : [];
         case 'get_tray': return [
           { id: '1a:1', name: 'Discord', icon: iconFor('D', '#5865f2'), live: true },
           { id: '2b:1', name: 'Steam', icon: iconFor('S', '#1b2838'), live: true },

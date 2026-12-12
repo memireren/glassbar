@@ -38,6 +38,8 @@ Görünüm seçeneklerinin listesi ve varsayılanları `ui/options.js` içindedi
 - Windows ile birlikte başlar (ayarlardan kapatılabilir).
 - Yeni sürüm çıkınca dock'ta mavi bir ok belirir; tıklayınca indirme sayfası açılır.
 - Tam ekran oyun veya video açılınca kendini gizler.
+- Uygulama simgesine sağ tıklayınca uygulamanın kendi girdileri de gelir: görevleri (Chrome'da "Yeni gizli pencere"), kendi listeleri ve son kullanılan dosyaları. Windows'un o uygulama için tuttuğu atlama listesinden okunur.
+- Sabitlenenler Windows görev çubuğundaki sırayla gelir; mağaza paketli uygulamalar (Claude, WhatsApp...) da dahildir.
 - Bir pencere dikkat istediğinde (Windows'ta görev çubuğu düğmesinin yanıp sönmesi) simgesi turuncu vurgulanır; programın simgesine koyduğu rozet (Outlook zarfı, Teams sayısı) ve pencere başlığındaki okunmamış sayısı ("(3) WhatsApp") simgenin üstünde görünür. Rozetler, GlassBar'dan sonra başlatılan programlardan gelir.
 
 ### Claude kullanımı
